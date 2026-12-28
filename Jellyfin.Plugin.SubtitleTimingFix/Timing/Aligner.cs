@@ -33,6 +33,9 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
     /// <summary>Up to this difference, moving by the average is worth it when the subtitles are off by much more.</summary>
     private const double Uneven = 1.2;
 
+    /// <summary>The speech pattern needs at least this many lines to go by.</summary>
+    private const int MinLines = 20;
+
     private double _heard;
 
     public async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, CancellationToken cancellationToken)
@@ -87,7 +90,7 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
         // Growing steadily: made for another film speed. The middle has to fit too, since a cut looks the same from the ends.
         var distance = end.SubtitleTime - start.SubtitleTime;
         var scale = SpeechTimer.Scales.MinBy(s => Math.Abs(((s - 1) * distance) - drift));
-        if (scale != 1 && Math.Abs(((scale - 1) * distance) - drift) <= Same)
+        if (Math.Abs((scale - 1) * distance) > Same && Math.Abs(((scale - 1) * distance) - drift) <= Same)
         {
             var offset = (start.Offset + start.SubtitleTime + end.Offset + end.SubtitleTime - (scale * (start.SubtitleTime + end.SubtitleTime))) / 2;
             var center = ((start.SubtitleTime + end.SubtitleTime) / 2 * scale) + offset;
@@ -110,6 +113,7 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
     /// <summary>Listens around these times in the audio, one after the other, until a line is recognized.</summary>
     private async Task<MatchPoint?> FindNearAsync(List<Cue> cues, AlignRequest request, double[] times, CancellationToken cancellationToken)
     {
+        var unclear = new List<double>();
         foreach (var time in times)
         {
             // Checking for voices costs almost nothing, so use it to pick the half minute with the most talking.
@@ -123,6 +127,11 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
             }
 
             var at = speech.Select(s => Math.Max(0, s.Start - 0.4)).MaxBy(t => speech.Sum(s => Math.Max(0, Math.Min(s.End, t + Clip) - Math.Max(s.Start, t))));
+            if (unclear.Any(t => Math.Abs(t - from - at) < 10))
+            {
+                continue;
+            }
+
             var begin = (int)(at * SpeechEngine.SampleRate);
             var clip = samples.AsMemory(begin, Math.Min(samples.Length - begin, (int)(Clip * SpeechEngine.SampleRate)));
             var words = await engine.ReadAsync(clip, request.SpeechLanguage, cancellationToken).ConfigureAwait(false);
@@ -133,6 +142,8 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
             {
                 return match;
             }
+
+            unclear.Add(from + at);
         }
 
         return null;
@@ -178,7 +189,7 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
             }
 
             var fit = SpeechTimer.Fit(parts, cues, 120);
-            log?.Invoke(FormattableString.Invariant($"Speech pattern over {parts.Count} parts: x{fit.Scale:0.#####} {fit.Offset:+0.00;-0.00} s, score {fit.Score:0.00}, lead {fit.Lead:0.0}, {fit.Agreeing} agree"));
+            log?.Invoke(FormattableString.Invariant($"Speech pattern over {parts.Count} parts: x{fit.Scale:0.#####} {fit.Offset:+0.00;-0.00} s, score {fit.Score:0.00}, lead {fit.Lead:0.0}, {fit.Agreeing} agree, {fit.Lines} lines"));
             if (IsClear(fit, parts.Count))
             {
                 return new Alignment(fit.Scale, fit.Offset, false, _heard);
@@ -188,10 +199,11 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
         throw new NoMatchException("The plugin couldn't match these subtitles to what is said in this video.");
     }
 
-    // Subtitles of other films reached a score of 4.8 and a lead of 1.8 at most, never both.
+    // Subtitles of other films reached a score of 5.3 and a lead of 2.1 at most (92 tries).
     internal static bool IsClear(SpeechFit fit, int parts)
-        => (fit.Score >= 6 && fit.Lead >= 2.5 && fit.Agreeing >= Math.Max(1, (int)Math.Ceiling(parts * 0.4)))
-            || (fit.Score >= 5.3 && fit.Lead >= 1.9 && parts >= 2 && fit.Agreeing == parts);
+        => fit.Lines >= MinLines // a few lines can fit in many places
+            && ((fit.Score >= 6 && fit.Lead >= 2.5 && fit.Agreeing >= Math.Max(1, (int)Math.Ceiling(parts * 0.4)))
+                || (fit.Score >= 5.6 && fit.Lead >= 2.2 && parts >= 2 && fit.Agreeing == parts));
 
     private static double Clamp(double time, double max) => Math.Max(0, max > 0 ? Math.Min(time, max) : time);
 }

@@ -13,7 +13,8 @@ public sealed record Listened(double Start, double Length, IReadOnlyList<Speech>
 /// <param name="Score">How far the best position stands out from the average one, in noise units.</param>
 /// <param name="Lead">How far the best position stands out from the next best, in noise units.</param>
 /// <param name="Agreeing">How many of the parts point to the same position on their own.</param>
-public sealed record SpeechFit(double Scale, double Offset, double Score, double Lead, int Agreeing);
+/// <param name="Lines">How many lines appear in the parts at that position.</param>
+public sealed record SpeechFit(double Scale, double Offset, double Score, double Lead, int Agreeing, int Lines);
 
 /// <summary>
 /// Lines subtitles up with speech without understanding a word: the pattern of talking and silence is the same in every
@@ -64,7 +65,8 @@ public static class SpeechTimer
         var near = (int)(6 / Frame);
         var agreeing = each.Count(s => Math.Abs(IndexOfMax(s, Math.Max(0, at - near), Math.Min(s.Length, at + near + 1)) - at) <= 0.6 / Frame);
         var offset = Refine(parts, cues, scale, (at - steps) * Frame);
-        return new SpeechFit(scale, offset, (total[at] - others.Average()) / noise, (total[at] - others.Max()) / noise, agreeing);
+        var lines = cues.Count(c => parts.Any(p => (c.Start * scale) + offset >= p.Start && (c.Start * scale) + offset < p.Start + p.Length));
+        return new SpeechFit(scale, offset, (total[at] - others.Average()) / noise, (total[at] - others.Max()) / noise, agreeing, lines);
     }
 
     /// <summary>Adds up both signs, each measured in its own noise.</summary>
