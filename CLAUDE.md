@@ -1,0 +1,39 @@
+# Working on this repository
+
+Jellyfin plugin (C#, `Jellyfin.Plugin.SubtitleTimingFix/`) that moves subtitles to the right time after listening to a little of the audio. Targets **Jellyfin 12 / .NET 10 only**; automatic fixing on Linux only. See README.md.
+
+## How it works
+
+- `Timing/Aligner.cs` decides. Same language: `TextMatcher` finds recognized words in the subtitles, near the start and near the end. Otherwise, or when that isn't clear: `SpeechTimer` compares when people talk with when lines appear. Not clear means the file is left alone and listed for matching by hand. Never loosen the limits without checking for wrong matches: a wrong shift is worse than none.
+- `SubtitleDocument` rewrites only the times; every other byte stays as it was.
+- `FixQueue` does one job at a time. The model downloads in the background; until it's there, only the speech pattern is used.
+- `GpuChoice` keeps the measured speeds and a "busy" file, so a driver crash that takes Jellyfin down turns the graphics card off.
+- **Stream numbers:** Jellyfin 12 counts external subtitles first, so its indexes change when a subtitle is added, and they aren't ffmpeg's. Use `Track.IndexInFile` for ffmpeg and `Track.Id` for requests.
+- Jellyfin's API leaves out null values, so in the web files test with `!x`, not `x === null`.
+- Jellyfin's Docker image has no libgomp (shipped in `runtimes/`), and its Vulkan loader and Intel/AMD drivers are in `/usr/lib/jellyfin-ffmpeg/lib`.
+- No Windows native libraries in the zip: Jellyfin tries to load every `.dll` it finds.
+- The settings page and `client.js` must show file names and titles with `textContent` only.
+
+## Test builds before pull requests
+
+The maintainer tests every change on their own server **before** a PR is opened, through the beta catalog (no zip files):
+1. Commit on the working branch and push. **Don't open a PR yet.**
+2. Ask the maintainer, then push the same commit to `beta`. The workflow publishes `beta-<version>` and adds it to `manifest-beta.json` (KyleRobi Beta catalog). Tell them the version and what to test.
+3. Open the PR only after they confirm it works.
+
+Test builds are numbered `<latest release>.<100 + commit count>` (`0.1.0.<n>` before the first release).
+
+## Testing
+
+- Docker `jellyfin/jellyfin:latest` with the build output in `/config/plugins/SubtitleTimingFix_<v>/`, next to Jellyfin Enhanced. Its report window needs a Seerr answer; a small stand-in server is enough.
+- `SUBTITLETIMINGFIX_TEST_MODELS` replaces the address the speech models come from. `SUBTITLETIMINGFIX_TEST_VULKAN=1` uses Vulkan without a graphics card (Mesa's llvmpipe).
+- Measure matching with real videos that have correct subtitles: shift them, fix them, compare with the original. Live captions are late by themselves and unsuitable.
+
+## Releases
+
+- v0.x are betas; v1.0.0 is the first production release.
+- Releases happen after the PR is merged, from the latest `main`, with the **Publish release** button, only after asking the maintainer and getting a yes each time:
+  `gh api -X POST repos/kylerobi/jellyfin-plugin-subtitle-timing-fix/actions/workflows/build.yml/dispatches -f ref=main -f 'inputs[release_version]=X.Y.Z' -f 'inputs[changelog]=What changed, for people updating'`
+- Never delete or recreate a release after the workflow ran; never edit `manifest.json` by hand except to remove a broken entry or reword a changelog. A release's version can't be reused.
+- After any beta or release, refresh the catalog: `gh api -X POST repos/kylerobi/jellyfin-plugin-repo/actions/workflows/update-catalog.yml/dispatches -f ref=main`.
+- Changelogs are for users, in plain words (`Changelog:` lines in commit messages; `Changelog: none` to skip).

@@ -1,0 +1,197 @@
+using Jellyfin.Plugin.SubtitleTimingFix.Services;
+
+namespace Jellyfin.Plugin.SubtitleTimingFix.Timing;
+
+/// <summary>How subtitle times should change: new time = old time * Scale + Offset.</summary>
+/// <param name="Scale">Speed difference (1 = none).</param>
+/// <param name="Offset">Seconds to add.</param>
+/// <param name="ByWords">True when lines were recognized, false when the pattern of speech was used.</param>
+/// <param name="SecondsHeard">How much audio was turned into text or checked for voices.</param>
+public sealed record Alignment(double Scale, double Offset, bool ByWords, double SecondsHeard);
+
+/// <summary>The subtitles couldn't be matched to the audio. The message is shown to the user.</summary>
+public sealed class NoMatchException(string message) : Exception(message);
+
+/// <summary>What the aligner needs to know about a video.</summary>
+/// <param name="Duration">Length in seconds, or 0 if unknown.</param>
+/// <param name="SpeechLanguage">Two-letter code for the audio, or "auto".</param>
+/// <param name="CompareWords">Whether the subtitles may be in the language that is spoken.</param>
+/// <param name="ReadAudio">Reads 16 kHz samples: start and length in seconds.</param>
+public sealed record AlignRequest(double Duration, string SpeechLanguage, bool CompareWords, Func<double, double, CancellationToken, Task<float[]>> ReadAudio);
+
+/// <summary>
+/// Works out how far off subtitles are while listening to as little audio as possible: a sentence near the start, another
+/// near the end to make sure the difference stays the same, and more only when those aren't clear.
+/// </summary>
+public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
+{
+    private const double Clip = 30;
+
+    /// <summary>Differences this small between the start and the end are measuring noise.</summary>
+    private const double Same = 0.45;
+
+    /// <summary>Up to this difference, moving by the average is worth it when the subtitles are off by much more.</summary>
+    private const double Uneven = 1.2;
+
+    private double _heard;
+
+    public async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, CancellationToken cancellationToken)
+    {
+        var spoken = cues.Where(c => c.Spoken).ToList();
+        if (spoken.Count < 5)
+        {
+            throw new NoMatchException("These subtitles have too few spoken lines to match.");
+        }
+
+        if (request.CompareWords && engine.CanRead)
+        {
+            var words = await ByWordsAsync(spoken, request, cancellationToken).ConfigureAwait(false);
+            if (words is not null)
+            {
+                return words;
+            }
+        }
+
+        return await BySpeechAsync(spoken, request, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<Alignment?> ByWordsAsync(List<Cue> cues, AlignRequest request, CancellationToken cancellationToken)
+    {
+        var first = cues[0].Start;
+        var span = cues[^1].Start - first;
+        var start = await FindNearAsync(cues, request, [first, first + (span * 0.12), first + (span * 0.25), first + (span * 0.4)], cancellationToken).ConfigureAwait(false);
+        if (start is null)
+        {
+            return null;
+        }
+
+        if (span < 150)
+        {
+            return new Alignment(1, start.Offset, true, _heard);
+        }
+
+        var last = cues[^1].Start + start.Offset;
+        var end = await FindNearAsync(cues, request, [last - (span * 0.1), last - (span * 0.2), last - (span * 0.32)], cancellationToken).ConfigureAwait(false);
+        if (end is null || end.SubtitleTime - start.SubtitleTime < 60)
+        {
+            // One clear match is what was asked for. The speech pattern would only be a weaker second opinion.
+            return start.Lines >= 4 ? new Alignment(1, start.Offset, true, _heard) : null;
+        }
+
+        var drift = end.Offset - start.Offset;
+        if (Math.Abs(drift) <= Same)
+        {
+            return new Alignment(1, (start.Offset + end.Offset) / 2, true, _heard);
+        }
+
+        // Growing steadily: made for another film speed. The middle has to fit too, since a cut looks the same from the ends.
+        var distance = end.SubtitleTime - start.SubtitleTime;
+        var scale = SpeechTimer.Scales.MinBy(s => Math.Abs(((s - 1) * distance) - drift));
+        if (scale != 1 && Math.Abs(((scale - 1) * distance) - drift) <= Same)
+        {
+            var offset = (start.Offset + start.SubtitleTime + end.Offset + end.SubtitleTime - (scale * (start.SubtitleTime + end.SubtitleTime))) / 2;
+            var center = ((start.SubtitleTime + end.SubtitleTime) / 2 * scale) + offset;
+            var middle = await FindNearAsync(cues, request, [center, center - (span * 0.1), center + (span * 0.1)], cancellationToken).ConfigureAwait(false);
+            if (middle is not null && Math.Abs((middle.SubtitleTime * scale) + offset - middle.SubtitleTime - middle.Offset) <= Same)
+            {
+                return new Alignment(scale, offset, true, _heard);
+            }
+        }
+
+        // Not even all the way through, but moving them still makes every part much better than it is now.
+        if (Math.Abs(drift) <= Uneven && Math.Min(Math.Abs(start.Offset), Math.Abs(end.Offset)) >= 4 * Math.Abs(drift))
+        {
+            return new Alignment(1, (start.Offset + end.Offset) / 2, true, _heard);
+        }
+
+        throw new NoMatchException(FormattableString.Invariant($"These subtitles are for a different version of this video: they are off by {start.Offset:0.0} s near the start and {end.Offset:0.0} s near the end."));
+    }
+
+    /// <summary>Listens around these times in the audio, one after the other, until a line is recognized.</summary>
+    private async Task<MatchPoint?> FindNearAsync(List<Cue> cues, AlignRequest request, double[] times, CancellationToken cancellationToken)
+    {
+        foreach (var time in times)
+        {
+            // Checking for voices costs almost nothing, so use it to pick the half minute with the most talking.
+            const double Look = 150;
+            var from = Clamp(time - 15, request.Duration - Look);
+            var samples = await request.ReadAudio(from, Look, cancellationToken).ConfigureAwait(false);
+            var speech = engine.FindSpeech(samples);
+            if (speech.Count == 0)
+            {
+                continue;
+            }
+
+            var at = speech.Select(s => Math.Max(0, s.Start - 0.4)).MaxBy(t => speech.Sum(s => Math.Max(0, Math.Min(s.End, t + Clip) - Math.Max(s.Start, t))));
+            var begin = (int)(at * SpeechEngine.SampleRate);
+            var clip = samples.AsMemory(begin, Math.Min(samples.Length - begin, (int)(Clip * SpeechEngine.SampleRate)));
+            var words = await engine.ReadAsync(clip, request.SpeechLanguage, cancellationToken).ConfigureAwait(false);
+            _heard += Clip;
+            var match = TextMatcher.Find(words.Select(w => w with { Start = w.Start + from + at }).ToList(), cues);
+            log?.Invoke(FormattableString.Invariant($"Listened at {from + at:0} s: {words.Count} words, ") + (match is null ? "no clear match" : FormattableString.Invariant($"{match.Lines} lines, {match.Offset:+0.00;-0.00} s")));
+            if (match is not null)
+            {
+                return match;
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<Alignment> BySpeechAsync(List<Cue> cues, AlignRequest request, CancellationToken cancellationToken)
+    {
+        var first = cues[0].Start;
+        var last = cues[^1].End;
+        var length = request.Duration > 0 ? request.Duration : last + 60;
+        const double Part = 240;
+
+        // Few parts first, spread over the video; more each time it isn't clear.
+        var parts = new List<Listened>();
+        var tried = new List<double>();
+        foreach (var count in new[] { 2, 4, 8, 14 })
+        {
+            var from = Clamp(first - 30, length - Part);
+            var to = Math.Max(from, Clamp(last - Part + 30, length - Part));
+            var before = tried.Count;
+            for (var i = 0; i < count; i++)
+            {
+                var start = from + ((to - from) * i / (count - 1));
+                if (tried.Any(t => Math.Abs(t - start) < Part * 0.9))
+                {
+                    continue;
+                }
+
+                tried.Add(start);
+                var samples = await request.ReadAudio(start, Part, cancellationToken).ConfigureAwait(false);
+                var speech = engine.FindSpeech(samples).Select(s => new Speech(s.Start + start, s.End + start)).ToList();
+                _heard += samples.Length / (double)SpeechEngine.SampleRate;
+                if (speech.Sum(s => s.End - s.Start) >= 10)
+                {
+                    // Music, credits and the end of the file say nothing.
+                    parts.Add(new Listened(start, samples.Length / (double)SpeechEngine.SampleRate, speech));
+                }
+            }
+
+            if (parts.Count == 0 || tried.Count == before)
+            {
+                continue;
+            }
+
+            var fit = SpeechTimer.Fit(parts, cues, 120);
+            log?.Invoke(FormattableString.Invariant($"Speech pattern over {parts.Count} parts: x{fit.Scale:0.#####} {fit.Offset:+0.00;-0.00} s, score {fit.Score:0.00}, lead {fit.Lead:0.0}, {fit.Agreeing} agree"));
+            if (IsClear(fit, parts.Count))
+            {
+                return new Alignment(fit.Scale, fit.Offset, false, _heard);
+            }
+        }
+
+        throw new NoMatchException("The plugin couldn't match these subtitles to what is said in this video.");
+    }
+
+    // Subtitles of other films reached a score of 4.8 and a lead of 1.8 at most, never both.
+    internal static bool IsClear(SpeechFit fit, int parts)
+        => (fit.Score >= 6 && fit.Lead >= 2.5 && fit.Agreeing >= Math.Max(1, (int)Math.Ceiling(parts * 0.4)))
+            || (fit.Score >= 5.3 && fit.Lead >= 1.9 && parts >= 2 && fit.Agreeing == parts);
+
+    private static double Clamp(double time, double max) => Math.Max(0, max > 0 ? Math.Min(time, max) : time);
+}

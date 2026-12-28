@@ -1,0 +1,371 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
+using Jellyfin.Plugin.SubtitleTimingFix.Timing;
+using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.Globalization;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Whisper.net;
+
+namespace Jellyfin.Plugin.SubtitleTimingFix.Services;
+
+/// <summary>Someone's request to fix one track.</summary>
+public sealed class FixJob
+{
+    public Guid Id { get; } = Guid.NewGuid();
+
+    public required string Key { get; init; }
+
+    public required Guid UserId { get; init; }
+
+    /// <summary>Gets or sets waiting, running, done or failed.</summary>
+    public string State { get; set; } = "waiting";
+
+    public string Message { get; set; } = "Waiting for another subtitle fix to finish…";
+
+    public Change? Change { get; set; }
+
+    public DateTime Finished { get; set; } = DateTime.MaxValue;
+}
+
+/// <summary>Fixes one track at a time, so listening never takes more than its share of the server.</summary>
+public sealed class FixQueue(
+    SubtitleStore store,
+    AudioReader audio,
+    ModelStore models,
+    GpuChoice gpu,
+    ILocalizationManager languages,
+    IHostApplicationLifetime lifetime,
+    ILogger<FixQueue> logger)
+{
+    private const int MostWaiting = 50;
+    private readonly ConcurrentDictionary<Guid, FixJob> _jobs = new();
+    private readonly SemaphoreSlim _one = new(1, 1);
+    private readonly Lock _lock = new();
+
+    private static string LibraryFolder => Path.GetDirectoryName(typeof(Plugin).Assembly.Location)!;
+
+    private static int Threads => Plugin.Instance?.Configuration.Threads is > 0 and var chosen
+        ? Math.Min(chosen, Environment.ProcessorCount)
+        : Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+
+    public FixJob? Find(Guid id) => _jobs.GetValueOrDefault(id);
+
+    /// <summary>Starts fixing a track. The same track asked for twice is one job. Null when too many are waiting.</summary>
+    public FixJob? Start(Track track, Guid userId)
+    {
+        lock (_lock)
+        {
+            foreach (var old in _jobs.Values.Where(j => j.Finished < DateTime.UtcNow.AddHours(-1)).ToList())
+            {
+                _jobs.TryRemove(old.Id, out _);
+            }
+
+            var active = _jobs.Values.Where(j => j.State is "waiting" or "running").ToList();
+            if (active.FirstOrDefault(j => j.Key == track.Key) is { } same)
+            {
+                return same;
+            }
+
+            if (active.Count >= MostWaiting)
+            {
+                return null;
+            }
+
+            var job = new FixJob { Key = track.Key, UserId = userId };
+            _jobs[job.Id] = job;
+            _ = Task.Run(() => RunAsync(job, track, lifetime.ApplicationStopping));
+            return job;
+        }
+    }
+
+    private async Task RunAsync(FixJob job, Track track, CancellationToken stopping)
+    {
+        try
+        {
+            await _one.WaitAsync(stopping).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        try
+        {
+            job.State = "running";
+            job.Message = "Reading the subtitles…";
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+            limit.CancelAfter(TimeSpan.FromMinutes(20));
+            await FixAsync(job, track, limit.Token).ConfigureAwait(false);
+            job.State = "done";
+        }
+        catch (Exception ex)
+        {
+            job.Message = ex switch
+            {
+                NoMatchException or IOException or PlatformNotSupportedException => ex.Message,
+                FormatException => "This subtitle file has no times that the plugin can read.",
+                OperationCanceledException => "This took too long and was stopped.",
+                _ => "Something went wrong. The details are in Jellyfin's log."
+            };
+            if (ex is NoMatchException)
+            {
+                logger.LogInformation("No match for {Title} ({Track}): {Reason}", track.Title, track.Name, ex.Message);
+                store.AddFailure(track, ex.Message);
+            }
+            else if (!stopping.IsCancellationRequested)
+            {
+                logger.LogError(ex, "Couldn't fix the subtitles of {Title} ({Track})", track.Title, track.Name);
+            }
+
+            job.State = "failed";
+        }
+        finally
+        {
+            job.Finished = DateTime.UtcNow;
+            _one.Release();
+        }
+    }
+
+    private async Task FixAsync(FixJob job, Track track, CancellationToken cancellationToken)
+    {
+        if (!SpeechEngine.Supported)
+        {
+            throw new PlatformNotSupportedException("This plugin can only listen to audio when Jellyfin runs on Linux (x64 or arm64). An administrator can still move the subtitles by hand.");
+        }
+
+        var original = await store.ReadAsync(track, cancellationToken).ConfigureAwait(false);
+        var cues = SubtitleDocument.Parse(original).Cues;
+        var voice = PickAudio(track) ?? throw new NoMatchException("This video has no audio.");
+        var spoken = Code(voice.Language);
+        var written = Code(track.Stream.Language);
+        var words = spoken is null || written is null || spoken == written;
+
+        // The first time, the speech model still has to come from the internet, which can take long. Try without it meanwhile.
+        var download = words ? models.Start(ModelStore.Chosen) : null;
+        var model = download is { IsCompletedSuccessfully: true } ? await download.ConfigureAwait(false) : null;
+
+        job.Message = "Listening to the audio…";
+        var request = new AlignRequest(
+            (track.Source.RunTimeTicks ?? 0) / (double)TimeSpan.TicksPerSecond,
+            spoken ?? "auto",
+            words,
+            (start, length, token) => audio.SamplesAsync(track.Source.Path, track.IndexInFile(voice), start, length, token));
+        Alignment alignment;
+        try
+        {
+            alignment = await AlignAsync(cues, request, model, cancellationToken).ConfigureAwait(false);
+        }
+        catch (NoMatchException) when (model is null && download is not null)
+        {
+            job.Message = $"Downloading the speech model ({ModelStore.Chosen.Megabytes} MB, only the first time)…";
+            try
+            {
+                model = await download.WaitAsync(TimeSpan.FromMinutes(5), cancellationToken).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                throw new NoMatchException("The plugin couldn't match these subtitles, and the speech model that could help couldn't be downloaded.");
+            }
+            catch (TimeoutException)
+            {
+                throw new NoMatchException("The speech model is still being downloaded. Try again later.");
+            }
+
+            job.Message = "Listening to the audio…";
+            alignment = await AlignAsync(cues, request, model, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (alignment.Scale == 1 && Math.Abs(alignment.Offset) < 0.15)
+        {
+            job.Message = "These subtitles are already on time, so nothing was changed.";
+        }
+        else
+        {
+            job.Message = "Saving…";
+            job.Change = await store.SaveAsync(track, original, alignment, false, job.UserId, cancellationToken).ConfigureAwait(false);
+            job.Message = Describe(job.Change);
+        }
+
+        if (model is not null && gpu.ShouldCompare())
+        {
+            _ = Task.Run(() => CompareAsync(request, cues, model, lifetime.ApplicationStopping), CancellationToken.None);
+        }
+    }
+
+    private async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, string? model, CancellationToken cancellationToken)
+    {
+        void Log(string line) => logger.LogInformation("{Line}", line);
+        using (var engine = FirstEngine())
+        {
+            if (model is null)
+            {
+                return await new Aligner(engine, Log).AlignAsync(cues, request, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        if (SpeechEngine.GpuFound && gpu.UseGpu())
+        {
+            GpuChoice.MarkBusy();
+            try
+            {
+                using var engine = Engine(model, true);
+                return await new Aligner(engine, Log).AlignAsync(cues, request, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not (NoMatchException or OperationCanceledException or IOException))
+            {
+                logger.LogWarning(ex, "The graphics card couldn't be used, so the processor does it");
+                gpu.Write(gpu.Read() with { GpuProblem = "The graphics card couldn't be used: " + ex.Message });
+            }
+            finally
+            {
+                GpuChoice.ClearBusy();
+            }
+        }
+
+        using (var engine = Engine(model, false))
+        {
+            return await new Aligner(engine, Log).AlignAsync(cues, request, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Times the graphics card and the processor on the same half minute, start-up included.</summary>
+    private async Task CompareAsync(AlignRequest request, IReadOnlyList<Cue> cues, string model, CancellationToken stopping)
+    {
+        try
+        {
+            await _one.WaitAsync(stopping).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!SpeechEngine.GpuFound || !gpu.ShouldCompare())
+            {
+                return;
+            }
+
+            var samples = await request.ReadAudio(cues[cues.Count / 2].Start, 30, stopping).ConfigureAwait(false);
+            async Task<double> TimeAsync(bool useGpu)
+            {
+                var watch = Stopwatch.StartNew();
+                using var engine = Engine(model, useGpu);
+                await engine.ReadAsync(samples, request.SpeechLanguage, stopping).ConfigureAwait(false);
+                await engine.ReadAsync(samples, request.SpeechLanguage, stopping).ConfigureAwait(false);
+                return Math.Round(watch.Elapsed.TotalSeconds, 2);
+            }
+
+            GpuChoice.MarkBusy();
+            double card;
+            try
+            {
+                card = await TimeAsync(true).ConfigureAwait(false);
+            }
+            finally
+            {
+                GpuChoice.ClearBusy();
+            }
+
+            if (!SpeechEngine.GpuFound)
+            {
+                return; // there was no usable driver, so that was the processor
+            }
+
+            var processor = await TimeAsync(false).ConfigureAwait(false);
+            gpu.Write(new GpuChoice.Speed(ModelStore.Chosen.Id, card, processor, null));
+            logger.LogInformation("Listening to a minute of audio takes {Gpu} s on the graphics card and {Cpu} s on the processor", card, processor);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Couldn't compare the graphics card with the processor");
+        }
+        finally
+        {
+            _one.Release();
+        }
+    }
+
+    /// <summary>An engine that only detects voices. The first one also loads the graphics drivers, which is where a bad one would crash.</summary>
+    private SpeechEngine FirstEngine()
+    {
+        SpeechEngine.AllowGpu = Plugin.Instance?.Configuration.Processor != "cpu" && gpu.Read().GpuProblem is null;
+        if (!SpeechEngine.AllowGpu)
+        {
+            return Engine(null, false);
+        }
+
+        GpuChoice.MarkBusy();
+        try
+        {
+            return Engine(null, false);
+        }
+        finally
+        {
+            GpuChoice.ClearBusy();
+        }
+    }
+
+    private static SpeechEngine Engine(string? model, bool useGpu)
+        => new(VoiceModel(), model, ModelStore.Chosen.Heads, Threads, useGpu, LibraryFolder);
+
+    /// <summary>The voice detector's file, taken out of the plugin the first time.</summary>
+    private static string VoiceModel()
+    {
+        const string Name = "silero-v6.2.0.bin";
+        var path = Path.Combine(Plugin.DataFolder, "models", Name);
+        if (!File.Exists(path))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using var source = typeof(Plugin).Assembly.GetManifestResourceStream($"{typeof(Plugin).Namespace}.{Name}")!;
+            using (var target = File.Create(path + ".part"))
+            {
+                source.CopyTo(target);
+            }
+
+            File.Move(path + ".part", path, true);
+        }
+
+        return path;
+    }
+
+    /// <summary>The audio in the subtitles' language if there is one, otherwise the one Jellyfin plays by default. Never a commentary.</summary>
+    internal MediaStream? PickAudio(Track track)
+    {
+        var all = track.Source.MediaStreams.Where(s => s.Type == MediaStreamType.Audio && !s.IsExternal).ToList();
+        var usable = all.Where(s => s.Title?.Contains("comment", StringComparison.OrdinalIgnoreCase) != true
+            && s.Title?.Contains("descri", StringComparison.OrdinalIgnoreCase) != true).ToList();
+        usable = usable.Count > 0 ? usable : all;
+        var written = Code(track.Stream.Language);
+        return usable.FirstOrDefault(s => written is not null && Code(s.Language) == written)
+            ?? usable.FirstOrDefault(s => s.Index == track.Source.DefaultAudioStreamIndex)
+            ?? usable.FirstOrDefault(s => s.IsDefault)
+            ?? usable.FirstOrDefault();
+    }
+
+    /// <summary>Two-letter code that the speech model knows, or null when the language is unknown.</summary>
+    private string? Code(string? language)
+    {
+        if (string.IsNullOrWhiteSpace(language) || language.ToLowerInvariant() is "und" or "mis" or "mul" or "zxx" or "unk")
+        {
+            return null;
+        }
+
+        var code = (languages.FindLanguageInfo(language)?.TwoLetterISOLanguageName ?? language).ToLowerInvariant().Split('-', '_')[0];
+        return code switch { "nb" or "nob" => "no", "iw" => "he", "fil" => "tl", "yue" or "cmn" => "zh", _ => code };
+    }
+
+    public static string Describe(Change change)
+    {
+        var offset = Math.Abs(change.Offset).ToString("0.0", CultureInfo.InvariantCulture);
+        var moved = change.Scale == 1
+            ? $"Moved {offset} seconds {(change.Offset > 0 ? "later" : "earlier")}."
+            : $"Changed the speed to match this video and moved {offset} seconds {(change.Offset > 0 ? "later" : "earlier")}.";
+        return moved + (change.Created
+            ? " Saved as a new subtitle track named \"Timing fixed\"; pick it in the player."
+            : " Start the video again to see the difference.");
+    }
+}
