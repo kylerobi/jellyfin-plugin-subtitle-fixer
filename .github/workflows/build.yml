@@ -4,7 +4,6 @@ on:
   push:
     branches: [main, beta]
     tags: ["v*"]
-    paths-ignore: ["**.md", "docs/**", "manifest*.json"]
   pull_request:
     paths-ignore: ["**.md", "docs/**", "manifest*.json"]
   # Actions -> Build -> Run workflow on main, with a version such as 1.2.3, publishes a production release:
