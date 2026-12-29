@@ -128,6 +128,42 @@ public sealed class BulkSync(
 
     private static string CheckedPath => Path.Combine(Plugin.DataFolder, "checked.json");
 
+    /// <summary>Gets a value indicating whether a sync is running or waiting for its turn.</summary>
+    public bool Busy
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _saved.Current is not null || _saved.Waiting.Count > 0;
+            }
+        }
+    }
+
+    /// <summary>Gets how far the running sync is, from 0 to 100.</summary>
+    public double Percent
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _saved.Current is { Total: > 0 } c ? 100.0 * (c.Position + c.Ahead.Count) / c.Total : 0;
+            }
+        }
+    }
+
+    /// <summary>Gets a value indicating whether the last sync was stopped.</summary>
+    public bool WasStopped
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _saved.Last is { Stopped: true };
+            }
+        }
+    }
+
     /// <summary>What the settings page shows.</summary>
     public object Status()
     {

@@ -104,6 +104,14 @@
                     <div><h2 class="sectionTitle" style="margin:0">Couldn't be matched</h2></div>
                     <button is="emby-button" type="button" id="ClearFailures" class="raised emby-button" hidden>Clear list</button>
                 </div>
+                <div id="AllAgain" class="stf-card stf-row" style="margin-bottom:.6em" hidden>
+                    <div style="flex:1 1 16em">
+                        <div id="AllAgainName"></div>
+                        <div id="AllAgainText" class="stf-small" role="status"></div>
+                    </div>
+                    <button is="emby-button" type="button" id="TryAll" class="raised emby-button stf-main">Try all again</button>
+                    <button is="emby-button" type="button" id="StopAll" class="raised emby-button" hidden>Stop</button>
+                </div>
                 <div id="Retried" class="stf-small" role="status" style="margin-bottom:.6em"></div>
                 <div id="Failures" class="stf-list"></div>
 
@@ -322,6 +330,7 @@
                     $('Many').hidden = !s.Supported;
                     supported = s.Supported;
                     showFailures(s.Failures);
+                    showAllAgain(s.Failures.length, s.Retry);
                     var m = s.Model;
                     var loading = m.Progress !== null && m.Progress !== undefined;
                     $('ModelState').textContent = m.Ready ? 'The speech model is ready.'
@@ -339,9 +348,23 @@
                     $('TogetherState').textContent = 'Automatic checks ' + t.Automatic + ' here: Jellyfin has ' + plural(t.Processors, 'processor thread')
                         + (t.FreeMegabytes ? ' and ' + (t.FreeMegabytes / 1024).toFixed(1) + ' GB of memory available' : '')
                         + '.';
-                    if (loading) timer = setTimeout(loadStatus, 1500);
+                    if (loading || s.Looking || (s.Retry && s.Retry.Running)) timer = setTimeout(loadStatus, 1500);
                 });
             }
+
+            function showAllAgain(count, r) {
+                var running = !!(r && r.Running);
+                $('AllAgain').hidden = !supported || (!running && count < 2 && !r);
+                $('AllAgainName').textContent = running ? 'Trying ' + plural(r.Total, 'subtitle') + ' again'
+                    : count ? plural(count, 'subtitle') + ' couldn\'t be matched' : 'Everything has been tried again';
+                $('AllAgainText').textContent = running ? (r.Stopped ? 'Stopping…' : r.Done + ' of ' + r.Total + ' done, ' + r.Fixed + ' fixed. This goes on when you leave this page.')
+                    : r ? 'Last time: ' + r.Fixed + ' of ' + r.Total + ' fixed' + (r.Stopped ? ', stopped after ' + r.Done : '') + '.'
+                    : 'Useful after an update of the plugin, or with another speech model.';
+                $('TryAll').hidden = running || !count;
+                $('StopAll').hidden = !running || r.Stopped;
+            }
+            $('TryAll').addEventListener('click', function () { call('POST', 'Admin/Failures/Retry', null, null).then(loadStatus); });
+            $('StopAll').addEventListener('click', function () { call('POST', 'Admin/Failures/Retry/Stop', null, null).then(loadStatus); });
 
             // What is being tried again, by key. The list can be drawn again meanwhile, so the rows get their text from here.
             var retries = {};
