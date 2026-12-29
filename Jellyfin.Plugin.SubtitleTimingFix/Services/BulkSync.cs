@@ -86,10 +86,16 @@ public sealed class BulkSync(
     private Dictionary<string, long> _checked = [];
     private Dictionary<Guid, NewVideo> _new = [];
     private bool _newChanged;
+    private List<SyncRequest> _dropped = [];
     private CancellationTokenSource? _stop;
     private string? _doing;
 
-    private sealed record Saved(SyncProgress? Current, List<SyncRequest> Waiting, SyncProgress? Last);
+    /// <param name="Stopped">The last sync that was stopped and can be resumed.</param>
+    private sealed record Saved(SyncProgress? Current, List<SyncRequest> Waiting, SyncProgress? Last, StoppedSync? Stopped = null);
+
+    /// <param name="Progress">How far it was.</param>
+    /// <param name="Waiting">The ones that were waiting behind it.</param>
+    private sealed record StoppedSync(SyncProgress Progress, List<SyncRequest> Waiting);
 
     /// <summary>A video to check.</summary>
     /// <param name="Due">When.</param>
@@ -102,6 +108,8 @@ public sealed class BulkSync(
     private static string NewPath => Path.Combine(Plugin.DataFolder, "new.json");
 
     private static string StatePath => Path.Combine(Plugin.DataFolder, "sync.json");
+
+    private static string StoppedItemsPath => Path.Combine(Plugin.DataFolder, "sync-items-stopped.json");
 
     private static string ItemsPath => Path.Combine(Plugin.DataFolder, "sync-items.json");
 
@@ -125,6 +133,7 @@ public sealed class BulkSync(
                 Using = queue.Using(),
                 New = _new.Count,
                 NewDoing = c is null ? _doing : null,
+                Resumable = c is null && _saved.Waiting.Count == 0 && _saved.Stopped is { } s ? new { s.Progress.Request.Name, s.Progress.Position, s.Progress.Total, s.Progress.Moved, s.Progress.OnTime, s.Progress.NoMatch, s.Progress.Skipped, s.Progress.Problems, Waiting = s.Waiting.Select(w => w.Name) } : null,
                 Last = _saved.Last is not { } l ? null : new { l.Request.Name, l.Total, l.Position, l.Moved, l.OnTime, l.NoMatch, l.Skipped, l.Problems, l.Finished, l.Stopped }
             };
         }
@@ -161,6 +170,11 @@ public sealed class BulkSync(
                 return "Too many syncs are waiting already.";
             }
 
+            if (_saved.Stopped?.Progress.Request.ItemId == itemId && _saved.Stopped is not null)
+            {
+                _saved = _saved with { Stopped = null }; // this starts it over
+            }
+
             _saved.Waiting.Add(new SyncRequest(Guid.NewGuid(), itemId, name, embedded, again, wait, userId));
             Save();
         }
@@ -169,11 +183,52 @@ public sealed class BulkSync(
         return null;
     }
 
+    /// <summary>Carries on with the sync that was stopped, and the ones that waited behind it. Returns why not, or null.</summary>
+    public string? Resume()
+    {
+        lock (_lock)
+        {
+            if (_saved.Current is not null || _saved.Waiting.Count > 0)
+            {
+                return "Another sync is running. Resume this one when it's done.";
+            }
+
+            if (_saved.Stopped is not { } stopped)
+            {
+                return "There is no stopped sync to resume.";
+            }
+
+            stopped.Progress.Stopped = false;
+            stopped.Progress.Finished = null;
+            _items = Read<List<Guid>>(StoppedItemsPath) ?? [];
+            if (_items.Count != stopped.Progress.Total)
+            {
+                _items = []; // look for the videos again; the ones that were checked are skipped
+            }
+
+            Write(ItemsPath, _items);
+            var last = _saved.Last == stopped.Progress ? null : _saved.Last;
+            _saved = new Saved(stopped.Progress, stopped.Waiting.ToList(), last);
+            Save();
+        }
+
+        _signal.Release();
+        return null;
+    }
+
+    private void KeepForLater(SyncProgress sync)
+    {
+        _saved = _saved with { Stopped = new StoppedSync(sync, _dropped) };
+        _dropped = [];
+        Write(StoppedItemsPath, _items);
+    }
+
     /// <summary>Stops the running sync and forgets the ones that are waiting. What was already moved stays moved.</summary>
     public void Stop()
     {
         lock (_lock)
         {
+            _dropped = _saved.Waiting.ToList();
             _saved.Waiting.Clear();
             if (_stop is not null)
             {
@@ -185,6 +240,7 @@ public sealed class BulkSync(
                 resting.Stopped = true;
                 resting.Finished = DateTime.UtcNow;
                 _saved = _saved with { Current = null, Last = resting };
+                KeepForLater(resting);
                 _doing = null;
             }
 
@@ -474,6 +530,11 @@ public sealed class BulkSync(
                 {
                     sync.Finished = DateTime.UtcNow;
                     _saved = _saved with { Current = null, Last = sync };
+                    if (sync.Stopped)
+                    {
+                        KeepForLater(sync);
+                    }
+
                     Save();
                 }
             }
@@ -632,7 +693,7 @@ public sealed class BulkSync(
     {
         lock (_lock)
         {
-            _saved = Read<Saved>(StatePath) is { } saved ? new Saved(saved.Current, (saved.Waiting ?? []).Concat(_saved.Waiting).ToList(), saved.Last) : _saved;
+            _saved = Read<Saved>(StatePath) is { } saved ? new Saved(saved.Current, (saved.Waiting ?? []).Concat(_saved.Waiting).ToList(), saved.Last, saved.Stopped) : _saved;
             _items = _saved.Current is null ? [] : Read<List<Guid>>(ItemsPath) ?? [];
             _checked = Read<Dictionary<string, long>>(CheckedPath) ?? [];
             foreach (var (id, video) in Read<Dictionary<Guid, NewVideo>>(NewPath) ?? [])

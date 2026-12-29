@@ -67,6 +67,10 @@
                 </div>
 
                 <div class="stf-small" style="margin-top:1em"><b id="UsingName"></b> <span id="UsingWhy"></span><div id="UsingNow"></div></div>
+                <div id="Resumable" class="stf-card stf-row" style="margin-top:1em" hidden>
+                    <div><b id="ResumeName"></b><div id="ResumeText" class="stf-small"></div></div>
+                    <button is="emby-button" type="button" id="Resume" class="raised emby-button stf-main">Resume</button>
+                </div>
                 <div id="NewState" class="stf-small" style="margin-top:.6em" role="status"></div>
                 <div style="margin-top:1em">
                     <label for="Search" class="stf-small">Find a show, episode or movie</label>
@@ -396,7 +400,14 @@
                     var l = s.Last;
                     if (running && !c) loadStatus();
                     running = !!c || s.Waiting.length > 0;
-                    $('Progress').hidden = !running && !l;
+                    var again = s.Resumable;
+                    $('Resumable').hidden = !again;
+                    if (again) {
+                        $('ResumeName').textContent = 'Stopped: ' + again.Name;
+                        $('ResumeText').textContent = again.Total ? again.Position + ' of ' + plural(again.Total, 'video') + ' done: ' + counts(again) : 'It had only just started.';
+                        if (again.Waiting.length) $('ResumeText').textContent += ' Next: ' + again.Waiting.join(', ');
+                    }
+                    $('Progress').hidden = !running && (!l || (l.Stopped && again)); // the card with Resume says the same
                     $('Stop').hidden = $('ProgressBar').hidden = !running;
                     if (c) {
                         $('ProgressName').textContent = 'Syncing ' + c.Name;
@@ -437,6 +448,10 @@
                 Dashboard.confirm('Every movie and episode is checked, one at a time. Subtitles that are a second or more off are moved. You can stop at any time, and undo it all in the History tab.', 'Sync everything', function (yes) { if (yes) startSync(null); });
             });
             $('Stop').addEventListener('click', function () { call('POST', 'Admin/Sync/Stop', null, null).then(function () { setTimeout(loadSync, 300); }); });
+
+            $('Resume').addEventListener('click', function () {
+                call('POST', 'Admin/Sync/Resume', null, null).then(loadSync, function (e) { return problem(e, 'This couldn\'t be resumed.').then(function (m) { Dashboard.alert(m); return loadSync(); }); });
+            });
 
             // --- finding a video ---
 

@@ -149,6 +149,11 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
         return NoContent();
     }
 
+    [Authorize(Policy = Admin)]
+    [HttpPost("Admin/Sync/Resume")]
+    public ActionResult ResumeSync()
+        => sync.Resume() is { } problem ? Conflict(new { Message = problem }) : NoContent();
+
     /// <summary>The history, newest first, with the syncs that can be undone as a whole.</summary>
     [Authorize(Policy = Admin)]
     [HttpGet("Admin/Changes")]

@@ -44,7 +44,7 @@ Start the video again after a fix; a player that is already open keeps the old t
 
 In **Sync now**, search for a show and press **Sync all episodes**, or **Seasons** to pick one season or episode. **Sync everything** checks every movie and episode.
 
-- Subtitles are checked one at a time. The tab shows how far it is and whether the graphics card or the processor recognizes the words, and **Stop** ends it. After a restart of Jellyfin it carries on where it was.
+- Subtitles are checked one at a time. The tab shows how far it is and whether the graphics card or the processor recognizes the words, and **Stop** ends it. **Resume** carries on with a stopped sync later, from the same place. After a restart of Jellyfin it carries on where it was.
 - It waits while someone is watching (you can turn that off), and fixes that people ask for are done in between.
 - Nobody looks at each result, so it's more careful than a single fix: subtitles that are less than a second off are left alone, and so are ones you matched by hand and forced subtitles.
 - Subtitles inside the videos are skipped unless you tick the option. They're nearly always right, and getting them out means reading each whole video.
