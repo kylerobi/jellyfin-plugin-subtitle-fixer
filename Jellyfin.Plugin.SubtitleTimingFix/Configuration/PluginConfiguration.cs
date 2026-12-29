@@ -13,8 +13,20 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>Gets or sets how many processor threads to use. 0 means half of them, at most 4.</summary>
     public int Threads { get; set; }
 
+    /// <summary>Gets or sets how many subtitles are worked on at the same time. 0 chooses a number that suits this server.</summary>
+    public int Together { get; set; }
+
+    /// <summary>Gets or sets how many days a fix can be undone. After that its original is deleted. 0 has no time limit.</summary>
+    public int KeepDays { get; set; } = 30;
+
     /// <summary>Gets or sets a value indicating whether only administrators can fix subtitles.</summary>
     public bool AdminsOnly { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether new movies and episodes are checked by themselves.</summary>
+    public bool CheckNew { get; set; }
+
+    /// <summary>Gets or sets the subtitle languages that are checked when nobody picks a single subtitle. Empty means all; "und" means subtitles without a language.</summary>
+    public string[] Languages { get; set; } = [];
 
     /// <summary>Gets or sets a value indicating whether the option is in the item's menu even when the report window has it.</summary>
     public bool AlwaysInMenu { get; set; }

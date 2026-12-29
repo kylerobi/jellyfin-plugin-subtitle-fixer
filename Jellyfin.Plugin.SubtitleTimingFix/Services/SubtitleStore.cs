@@ -4,7 +4,7 @@ using System.Text.Json;
 using Jellyfin.Plugin.SubtitleTimingFix.Timing;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
-using MediaBrowser.Controller.MediaEncoding;
+using MediaBrowser.Controller.IO;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
@@ -27,7 +27,15 @@ public sealed record Track(Video Item, MediaSourceInfo Source, MediaStream Strea
     public string Key => $"{Item.Id:N}/{Source.Id}/{(Stream.IsExternal ? Stream.Path : IndexInFile(Stream))}";
 
     /// <summary>Gets the same without the file's path, for people who aren't administrators.</summary>
-    public string Id => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Key)))[..24];
+    public string Id => IdOf(Key);
+
+    /// <summary>Gets what is worked on: a subtitle file, which several versions of a video can share, or one track inside a video.</summary>
+    public string File => Stream.IsExternal ? Stream.Path : $"{Source.Path}#{IndexInFile(Stream)}";
+
+    /// <summary>The id of the track that a change to this one ends up in: itself, or a new file for subtitles inside the video.</summary>
+    public string IdAfter(Change change) => IdOf($"{Item.Id:N}/{Source.Id}/{change.Path}");
+
+    private static string IdOf(string key) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..24];
 
     /// <summary>
     /// The number ffmpeg knows a stream of the video file by. Jellyfin's own numbers count external subtitles first, so they
@@ -39,7 +47,8 @@ public sealed record Track(Video Item, MediaSourceInfo Source, MediaStream Strea
 /// <summary>A subtitle file this plugin changed.</summary>
 public sealed record Change(
     Guid Id, Guid ItemId, string Title, string TrackName, string Path, bool Created, string? LinkTarget, string Written,
-    double Scale, double Offset, bool ByWords, bool ByHand, Guid UserId, DateTime When);
+    double Scale, double Offset, bool ByWords, bool ByHand, Guid UserId, DateTime When, Guid? SyncId = null, string? SyncName = null,
+    double? OffsetEnd = null);
 
 /// <summary>A track that couldn't be matched, for an administrator to do by hand.</summary>
 public sealed record Failure(string Key, Guid ItemId, string Title, string TrackName, string Reason, DateTime When);
@@ -48,17 +57,21 @@ public sealed record Failure(string Key, Guid ItemId, string Title, string Track
 public sealed class SubtitleStore(
     ILibraryManager library,
     IMediaSourceManager sources,
-    ISubtitleEncoder subtitles,
+    AudioReader reader,
+    IPathManager paths,
     ILibraryMonitor monitor,
     IProviderManager providers,
     IFileSystem fileSystem,
     ILogger<SubtitleStore> logger)
 {
     private const int Kept = 1000;
+    private const int KeptChanges = 2000;
     private readonly Lock _lock = new();
+    private readonly SemaphoreSlim _refresh = new(1, 1);
     private State? _state;
 
-    private sealed record State(List<Change> Changes, List<Failure> Failures);
+    /// <param name="ByHand">Files matched by hand whose change is too old to be kept. They still may not be overruled.</param>
+    private sealed record State(List<Change> Changes, List<Failure> Failures, HashSet<string>? ByHand = null);
 
     private static string StatePath => Path.Combine(Plugin.DataFolder, "history.json");
 
@@ -78,6 +91,9 @@ public sealed class SubtitleStore(
             .SelectMany(s => s.MediaStreams.Where(m => m.Type == MediaStreamType.Subtitle && CanMove(m)).Select(m => new Track(video, s, m)))
             .ToList();
 
+    /// <summary>Whether Jellyfin has looked inside the file yet.</summary>
+    public bool IsRead(Video video) => sources.GetStaticMediaSources(video, false).Any(s => s.MediaStreams.Any(m => m.Type is MediaStreamType.Video or MediaStreamType.Audio));
+
     public Track? FindTrack(Video video, string id) => Tracks(video).FirstOrDefault(t => t.Id == id);
 
     private static bool CanMove(MediaStream stream)
@@ -90,30 +106,28 @@ public sealed class SubtitleStore(
         return stream.IsTextSubtitleStream && stream.Codec?.ToLowerInvariant() is not ("dvb_teletext" or "eia_608" or "eia_708");
     }
 
-    /// <summary>The subtitles as a file. Embedded ones are taken out of the video by Jellyfin, which keeps a copy in its cache.</summary>
-    public async Task<byte[]> ReadAsync(Track track, CancellationToken cancellationToken)
-    {
-        if (track.Stream.IsExternal)
-        {
-            return await File.ReadAllBytesAsync(track.Stream.Path, cancellationToken).ConfigureAwait(false);
-        }
+    /// <summary>The file that a fix of this track writes.</summary>
+    public string Target(Track track) => track.Stream.IsExternal ? track.Stream.Path : NewFilePath(track);
 
-        var stream = await subtitles.GetSubtitles(track.Item, track.Source.Id, track.Stream.Index, Extension(track.Stream), 0, 0, true, cancellationToken).ConfigureAwait(false);
-        await using (stream.ConfigureAwait(false))
-        {
-            using var copy = new MemoryStream();
-            await stream.CopyToAsync(copy, cancellationToken).ConfigureAwait(false);
-            return copy.ToArray();
-        }
-    }
+    /// <summary>The subtitles as a file. Embedded ones are taken out of the video.</summary>
+    public Task<byte[]> ReadAsync(Track track, CancellationToken cancellationToken)
+        => track.Stream.IsExternal
+            ? File.ReadAllBytesAsync(track.Stream.Path, cancellationToken)
+            : reader.SubtitlesAsync(
+                track.Source.Path,
+                track.IndexInFile(track.Stream),
+                Extension(track.Stream) == "ass",
+                track.Stream.Codec?.ToLowerInvariant() is not ("ass" or "ssa" or "subrip" or "srt"),
+                cancellationToken);
 
     private static string Extension(MediaStream stream) => stream.Codec?.ToLowerInvariant() is "ass" or "ssa" ? "ass" : "srt";
 
     /// <summary>Writes the moved subtitles. An external file is replaced; embedded ones get a new file, since the video isn't touched.</summary>
-    public async Task<Change> SaveAsync(Track track, byte[] original, Alignment alignment, bool byHand, Guid userId, CancellationToken cancellationToken)
+    public async Task<Change> SaveAsync(Track track, byte[] original, Alignment alignment, bool byHand, Guid userId, CancellationToken cancellationToken, SyncRequest? sync = null)
     {
-        var moved = SubtitleDocument.Parse(original).Retime(alignment.Scale, alignment.Offset);
-        var path = track.Stream.IsExternal ? track.Stream.Path : NewFilePath(track);
+        var document = SubtitleDocument.Parse(original);
+        var moved = document.Retime(alignment.Apply);
+        var path = Target(track);
         var id = Guid.NewGuid();
         var created = !File.Exists(path);
         string? link = null;
@@ -125,7 +139,8 @@ public sealed class SubtitleStore(
         }
 
         var change = new Change(
-            id, track.Item.Id, track.Title, track.Name, path, created, link, Hash(moved), alignment.Scale, alignment.Offset, alignment.ByWords, byHand, userId, DateTime.UtcNow);
+            id, track.Item.Id, track.Title, track.Name, path, created, link, Hash(moved), alignment.Scale, alignment.Points is null ? alignment.Offset : alignment.Off(document.Cues[0].Start), alignment.ByWords, byHand, userId, DateTime.UtcNow, sync is null || sync.Id == Guid.Empty ? null : sync.Id, sync?.Name,
+            alignment.Points is null ? null : alignment.Off(document.Cues[^1].Start));
         try
         {
             Replace(path, moved);
@@ -141,20 +156,20 @@ public sealed class SubtitleStore(
         {
             var state = Load();
             state.Changes.Add(change);
+            state.ByHand!.Remove(path);
             state.Failures.RemoveAll(f => f.Key == track.Key);
-            while (state.Changes.Count > Kept)
-            {
-                File.Delete(BackupPath(state.Changes[0].Id));
-                state.Changes.RemoveAt(0);
-            }
-
+            Forget(state);
             Save(state);
         }
 
-        Refresh(track.Item);
-        logger.LogInformation("Moved subtitles of {Title} ({Track}) by {Offset:0.00} s, speed x{Scale:0.#####}: {Path}", track.Title, track.Name, alignment.Offset, alignment.Scale, path);
+        Written?.Invoke(path);
+        Refresh(track.Item, created);
+        logger.LogInformation("Moved subtitles of {Title} ({Track}) by {Offset:0.00} s, speed x{Scale:0.#####}, {Points} points: {Path}", track.Title, track.Name, change.Offset, alignment.Scale, alignment.Points?.Count ?? 1, path);
         return change;
     }
+
+    /// <summary>Raised with the path of a subtitle file that this plugin wrote or put back.</summary>
+    public event Action<string>? Written;
 
     /// <summary>Puts the original back. Returns why not, or null when it worked.</summary>
     public string? Undo(Change change)
@@ -164,7 +179,7 @@ public sealed class SubtitleStore(
             var state = Load();
             if (!state.Changes.Any(c => c.Id == change.Id))
             {
-                return "This change was already undone.";
+                return "This change was already undone, or it's too old to be undone.";
             }
 
             if (state.Changes.Last(c => c.Path == change.Path).Id != change.Id)
@@ -208,11 +223,71 @@ public sealed class SubtitleStore(
 
         if (library.GetItemById(change.ItemId) is { } item)
         {
-            Refresh(item);
+            Refresh(item, change.Created);
+        }
+
+        if (File.Exists(change.Path))
+        {
+            Written?.Invoke(change.Path);
         }
 
         logger.LogInformation("Put back the original subtitles of {Title}: {Path}", change.Title, change.Path);
         return null;
+    }
+
+    /// <summary>Forgets fixes that are older than the settings say, with their originals. The subtitles stay as they are.</summary>
+    public void Forget()
+    {
+        lock (_lock)
+        {
+            var state = Load();
+            if (Forget(state))
+            {
+                Save(state);
+            }
+        }
+    }
+
+    private bool Forget(State state)
+    {
+        var days = Plugin.Instance?.Configuration.KeepDays ?? 0;
+        var oldest = days > 0 ? DateTime.UtcNow.AddDays(-Math.Min(days, 36500)) : DateTime.MinValue;
+        var most = state.Changes.Count - KeptChanges;
+        var old = state.Changes.Where((c, i) => i < most || c.When < oldest).ToList();
+        if (old.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var change in old)
+        {
+            try
+            {
+                File.Delete(BackupPath(change.Id));
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                logger.LogWarning(ex, "Couldn't delete the original of {Path}", change.Path);
+            }
+        }
+
+        var gone = old.Select(c => c.Id).ToHashSet();
+        state.Changes.RemoveAll(c => gone.Contains(c.Id));
+        var kept = state.Changes.Select(c => c.Path).ToHashSet(StringComparer.Ordinal);
+        foreach (var file in old.GroupBy(c => c.Path).Where(g => g.Last().ByHand && !kept.Contains(g.Key)))
+        {
+            state.ByHand!.Add(file.Key);
+        }
+
+        logger.LogInformation("Forgot {Count} old fixes and their originals", old.Count);
+        return true;
+    }
+
+    /// <summary>The space that the originals take, in bytes.</summary>
+    public long OriginalsSize()
+    {
+        var folder = new DirectoryInfo(Path.GetDirectoryName(BackupPath(Guid.Empty))!);
+        return folder.Exists ? folder.EnumerateFiles().Sum(f => f.Exists ? f.Length : 0) : 0;
     }
 
     public IReadOnlyList<Change> Changes()
@@ -220,6 +295,22 @@ public sealed class SubtitleStore(
         lock (_lock)
         {
             return Load().Changes.AsEnumerable().Reverse().ToList();
+        }
+    }
+
+    /// <summary>Whether an administrator matched these subtitles by hand, which nothing automatic may overrule.</summary>
+    public bool IsByHand(Track track)
+    {
+        lock (_lock)
+        {
+            var state = Load();
+            if (state.ByHand!.Count == 0 && !state.Changes.Any(c => c.ByHand && c.ItemId == track.Item.Id))
+            {
+                return false;
+            }
+
+            var path = Target(track);
+            return state.Changes.LastOrDefault(c => c.Path == path)?.ByHand ?? state.ByHand.Contains(path);
         }
     }
 
@@ -247,13 +338,25 @@ public sealed class SubtitleStore(
         }
     }
 
+    public void ClearFailures()
+    {
+        lock (_lock)
+        {
+            var state = Load();
+            state.Failures.Clear();
+            Save(state);
+        }
+    }
+
     public void RemoveFailure(string key)
     {
         lock (_lock)
         {
             var state = Load();
-            state.Failures.RemoveAll(f => f.Key == key);
-            Save(state);
+            if (state.Failures.RemoveAll(f => f.Key == key) > 0)
+            {
+                Save(state);
+            }
         }
     }
 
@@ -314,8 +417,43 @@ public sealed class SubtitleStore(
         }
     }
 
-    private void Refresh(BaseItem item)
-        => providers.QueueRefresh(item.Id, new MetadataRefreshOptions(new DirectoryService(fileSystem)), RefreshPriority.High);
+    /// <summary>
+    /// Lets Jellyfin look at the video's files again. A file more or less renumbers the subtitles inside the video, while Jellyfin
+    /// keeps what it took out of the video under the old numbers, and would show the wrong language. So that is thrown away.
+    /// </summary>
+    private void Refresh(BaseItem item, bool renumbered)
+    {
+        var options = new MetadataRefreshOptions(new DirectoryService(fileSystem));
+        if (!renumbered)
+        {
+            providers.QueueRefresh(item.Id, options, RefreshPriority.High);
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            await _refresh.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await providers.RefreshFullItem(item, options, CancellationToken.None).ConfigureAwait(false);
+                foreach (var source in sources.GetStaticMediaSources(item, false))
+                {
+                    if (paths.GetSubtitleFolderPath(source.Id) is { } folder && Directory.Exists(folder))
+                    {
+                        Directory.Delete(folder, true);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Couldn't refresh {Title}", item.Name);
+            }
+            finally
+            {
+                _refresh.Release();
+            }
+        });
+    }
 
     private static string Hash(byte[] content) => Convert.ToHexString(SHA256.HashData(content));
 
@@ -336,7 +474,8 @@ public sealed class SubtitleStore(
             File.Copy(StatePath, StatePath + ".bad", true);
         }
 
-        return _state ??= new State(new(), new());
+        _state ??= new State(new(), new());
+        return _state = _state with { ByHand = _state.ByHand ?? new(StringComparer.Ordinal) };
     }
 
     private static void Save(State state)

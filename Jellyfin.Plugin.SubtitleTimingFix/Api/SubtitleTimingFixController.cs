@@ -11,7 +11,7 @@ namespace Jellyfin.Plugin.SubtitleTimingFix.Api;
 [ApiController]
 [Authorize]
 [Route("SubtitleTimingFix")]
-public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, AudioReader audio, ModelStore models, GpuChoice gpu) : ControllerBase
+public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, AudioReader audio, ModelStore models, GpuChoice gpu, BulkSync sync) : ControllerBase
 {
     private const string Admin = "RequiresElevation";
 
@@ -22,6 +22,9 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
     public sealed record MoveBody([Required] string Id, [Range(0.8, 1.25)] double Scale, [Range(-7200, 7200)] double Offset);
 
     public sealed record KeyBody([Required] string Key);
+
+    /// <summary>What to sync: a series or season, or everything when All is set.</summary>
+    public sealed record SyncBody(Guid? ItemId, bool All, bool Embedded, bool Again, bool Wait = true);
 
     /// <summary>Gets the signed-in user, or null for an API key.</summary>
     private Guid? UserId => Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out var id) && id != Guid.Empty ? id : null;
@@ -59,6 +62,8 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
                 t.Id,
                 Name = versions > 1 ? $"{t.Name} ({t.Source.Name})" : t.Name,
                 t.Stream.Language,
+                t.Stream.Index,
+                SourceId = t.Source.Id,
                 Key = IsAdmin ? t.Key : null // has the file's path in it
             })
         });
@@ -114,9 +119,84 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
             SpeechEngine.Supported,
             Model = new { model.Id, model.Megabytes, Ready = System.IO.File.Exists(ModelStore.PathOf(model)), models.Progress, models.Error },
             Speed = new { speed.Gpu, speed.Cpu, speed.GpuProblem, SpeechEngine.NoGpu },
-            Failures = store.Failures(),
-            Changes = store.Changes().Take(100).Select(c => new { c.Id, c.ItemId, c.Path, c.Title, c.TrackName, c.ByHand, c.When, Message = FixQueue.Describe(c).Split(". ")[0].TrimEnd('.') + "." })
+            Together = queue.TogetherInfo(),
+            Failures = store.Failures()
         });
+    }
+
+    [Authorize(Policy = Admin)]
+    [HttpGet("Admin/Sync")]
+    public ActionResult SyncStatus()
+    {
+        Response.Headers.CacheControl = "no-store";
+        return Ok(sync.Status());
+    }
+
+    [Authorize(Policy = Admin)]
+    [HttpPost("Admin/Sync")]
+    public ActionResult StartSync([FromBody] SyncBody body)
+    {
+        if (!SpeechEngine.Supported || body.All == body.ItemId.HasValue)
+        {
+            return BadRequest(new { Message = "This can't be synced." });
+        }
+
+        return sync.Start(body.ItemId, body.Embedded, body.Again, body.Wait, UserId ?? Guid.Empty) is { } problem ? Conflict(new { Message = problem }) : NoContent();
+    }
+
+    [Authorize(Policy = Admin)]
+    [HttpPost("Admin/Sync/Stop")]
+    public ActionResult StopSync()
+    {
+        sync.Stop();
+        return NoContent();
+    }
+
+    [Authorize(Policy = Admin)]
+    [HttpPost("Admin/Sync/Resume")]
+    public ActionResult ResumeSync()
+        => sync.Resume() is { } problem ? Conflict(new { Message = problem }) : NoContent();
+
+    /// <summary>The history, newest first, with the syncs that can be undone as a whole.</summary>
+    [Authorize(Policy = Admin)]
+    [HttpGet("Admin/Changes")]
+    public ActionResult Changes([FromQuery, Range(0, int.MaxValue)] int start, [FromQuery] string? search)
+    {
+        Response.Headers.CacheControl = "no-store";
+        store.Forget(); // also right after the number of days was changed
+        var all = store.Changes();
+        var found = string.IsNullOrWhiteSpace(search) ? all : all.Where(c => c.Title.Contains(search.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+        return Ok(new
+        {
+            Total = found.Count,
+            KeepDays = Plugin.Instance?.Configuration.KeepDays ?? 0,
+            Megabytes = Math.Round(store.OriginalsSize() / 1e6, 1),
+            Syncs = all.Where(c => c.SyncId is not null).GroupBy(c => c.SyncId).Take(20).Select(g => new { Id = g.Key, Name = g.First().SyncName, Count = g.Count(), g.First().When }),
+            Changes = found.Skip(start).Take(100).Select(c => new { c.Id, c.ItemId, c.Path, c.Title, c.TrackName, c.ByHand, New = c.SyncName is not null && c.SyncId is null, c.When, Message = FixQueue.DescribeMove(c) })
+        });
+    }
+
+    /// <summary>Undoes everything one sync changed, except what was changed again since.</summary>
+    [Authorize(Policy = Admin)]
+    [HttpPost("Admin/Syncs/{id}/Undo")]
+    public async Task<ActionResult> UndoSync([FromRoute] Guid id)
+    {
+        var changes = store.Changes().Where(c => c.SyncId == id).ToList();
+        if (changes.Count == 0)
+        {
+            return NotFound();
+        }
+
+        // Goes on when the browser stops waiting, which it (or a proxy in between) does after a minute or so.
+        var work = Task.Run(() => changes.Count(c => store.Undo(c) is null));
+        if (await Task.WhenAny(work, Task.Delay(TimeSpan.FromSeconds(20))).ConfigureAwait(false) != work)
+        {
+            return Ok(new { Message = $"Putting back the originals of {changes.Count} subtitles. This goes on in the background; they disappear from the history when they're done." });
+        }
+
+        var undone = await work.ConfigureAwait(false);
+        var left = changes.Count - undone;
+        return Ok(new { Message = $"{undone} of {changes.Count} original subtitles are back." + (left == 0 ? string.Empty : $" {left} were changed again since, so they were left alone.") });
     }
 
     [Authorize(Policy = Admin)]
@@ -144,6 +224,14 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
     public ActionResult RemoveFailure([FromBody] KeyBody body)
     {
         store.RemoveFailure(body.Key);
+        return NoContent();
+    }
+
+    [Authorize(Policy = Admin)]
+    [HttpPost("Admin/Failures/Clear")]
+    public ActionResult ClearFailures()
+    {
+        store.ClearFailures();
         return NoContent();
     }
 
@@ -237,6 +325,9 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
         job.Id,
         job.State,
         job.Message,
+        Moved = job.Change is null ? null : FixQueue.DescribeMove(job.Change),
+        job.TrackId,
+        NewFile = job.Change?.Created == true,
         ChangeId = job.Change is { } change && (IsAdmin || change.UserId == UserId) ? change.Id : (Guid?)null
     };
 }

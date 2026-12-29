@@ -2,18 +2,20 @@
 
 A Jellyfin plugin that moves subtitles that are too early or too late to the right time. Someone picks **Fix the timing** for an episode or movie; the plugin listens to a small part of the audio, finds the same moment in the subtitles, and moves the whole file by the difference.
 
-- **Only when asked.** Nothing runs in the background or during library scans.
-- **Where people find it.** With [Jellyfin Enhanced](https://github.com/n00bcodr/Jellyfin-Enhanced), it's in the **Report issue** window, under **Subtitles**. Where that isn't offered, it's in the ⋮ menu of an episode or movie.
-- **Little work for the server.** It listens to about half a minute near the start and another near the end instead of the whole video, one video at a time.
+- **Only when asked.** Nothing runs by itself, unless you turn on the check of new movies and episodes.
+- **One or many.** Administrators can also sync a season, a whole show or everything at once.
+- **Where people find it.** With [Jellyfin Enhanced](https://github.com/n00bcodr/Jellyfin-Enhanced), it's in the **Report issue** window, under **Subtitles**. Where that isn't offered, it's in the ⋮ menu of an episode or movie. While watching, the video player's subtitle menu has **Sync these subtitles**.
+- **Little work for the server.** It listens to about half a minute near the start and another near the end instead of the whole video. You choose how many it does at the same time.
 - **Different languages.** If the audio and the subtitles are in the same language, it recognizes the words. If they aren't, it compares when people talk with when lines appear.
 - **Subtitles made for another film speed** (such as 25 instead of 23.976 frames per second) are stretched to fit.
+- **Differences that change along the video**, for example because a moment was cut or added, are followed: it listens at a few more places and moves every line by what fits there.
 - **Leaves the file alone when it isn't sure.** The video is then listed in the settings, where an administrator can match a line by hand.
-- **Undo.** Every original is kept. The person who asked for a fix, and administrators, can undo it.
+- **Undo.** Originals are kept for 30 days, or as long as you choose. The person who asked for a fix, and administrators, can undo it.
 
 ## What it can't do
 
 - Picture subtitles (Blu-ray PGS, DVD VobSub) have no text times to change.
-- Subtitles for another cut of the video, with scenes added or removed, need more than one shift. The plugin says so and changes nothing.
+- Subtitles for a very different cut of the video, such as an extended edition with lines this video doesn't have, can't be fitted. The plugin says so and changes nothing. If the subtitles are in another language than the audio, it can only follow one shift or another film speed.
 - The option shows in Jellyfin's web client and in apps built on it. Other apps don't load it, but they do play the fixed subtitles.
 - Automatic fixing needs Jellyfin on Linux (x64 or arm64), which includes the Docker image. On other systems the plugin loads, but only shifting by hand is available.
 
@@ -22,8 +24,8 @@ A Jellyfin plugin that moves subtitles that are too early or too late to the rig
 Needs Jellyfin 12.
 
 1. In Jellyfin, open **Dashboard → Plugins → Repositories**, click **+** and add:
-   - Name: `KyleRobi Beta`
-   - URL: `https://raw.githubusercontent.com/kylerobi/jellyfin-plugin-repo/main/manifest-beta.json`
+   - Name: `KyleRobi`
+   - URL: `https://raw.githubusercontent.com/kylerobi/jellyfin-plugin-repo/main/manifest.json`
 2. Install **Subtitle Timing Fix** from the catalog and restart Jellyfin. The download is about 21 MB, because the speech engine comes with it.
 3. Reload the web client.
 
@@ -34,11 +36,36 @@ Jellyfin must be allowed to write in the folder where the subtitles are.
 - **Subtitle files next to the video** (`.srt`, `.vtt`, `.ass`, `.ssa`) are changed in place. Only the times change; text, styling and encoding stay as they were. If the file is a hard link or a symbolic link, the other copy isn't touched.
 - **Subtitles inside the video** aren't touched. The moved copy is saved as a new track called **Timing fixed**, next to the video or in Jellyfin's metadata folder, depending on the library's setting.
 
-Start the video again after a fix; a player that is already open keeps the old times.
+## While watching
+
+Choose the subtitles in the video player, open the subtitle menu again and press **Sync these subtitles**. The video keeps playing, and the moved subtitles appear by themselves, with **Undo** next to the result. For subtitles inside the video, and ones burned into the picture, the video reloads for a moment at the same place.
+
+After a fix from anywhere else, start the video again; a player that is already open keeps the old times.
+
+## Sync a season, a show or everything
+
+**Dashboard → Subtitle Timing Fix** has three tabs: **Sync now**, **Settings** and **History**.
+
+In **Sync now**, search for a show and press **Sync all episodes**, or **Seasons** to pick one season or episode. **Sync everything** checks every movie and episode.
+
+- Several subtitles are checked at the same time if the server can handle it (see **Subtitles checked at the same time** below). The tab shows how far it is and whether the graphics card or the processor recognizes the words, and **Stop** ends it. **Resume** carries on with a stopped sync later, from the same place. After a restart of Jellyfin it carries on where it was.
+- It waits while someone is watching (you can turn that off), and fixes that people ask for are done in between.
+- Nobody looks at each result, so it's more careful than a single fix: subtitles that are less than a second off are left alone, and so are ones you matched by hand and forced subtitles.
+- Subtitles inside the videos are skipped unless you tick the option. They're nearly always right, and getting them out means reading each whole video.
+- The next sync only checks subtitles that are new or changed, unless you tick **Check ones again that were checked before**.
+- **History** lists everything that was moved. **Undo all** puts back the originals of a whole sync, as far as they're still kept: the newest 2,000 fixes, for 30 days unless you change it.
+
+### New movies and episodes
+
+Turn on **Settings → Check new movies and episodes by themselves** to check each one about two minutes after it's added. Subtitle files that are added later, for example by a subtitle downloader, are checked too. New videos go before the rest of a running sync and don't wait for people who are watching.
+
+### Only some languages
+
+Under **Settings → Subtitle languages** you can limit new videos, seasons, shows and **Sync everything** to the languages you pick. A single subtitle that someone picks is always checked.
 
 ## Match by hand
 
-**Dashboard → Subtitle Timing Fix** lists what the plugin couldn't match. You can also pick any other video, or press **Match again by hand** on a subtitle it already changed.
+The **Sync now** tab also lists what the plugin couldn't match, with **Try again** and **Match by hand**. A single try is a little less strict than a sync of many, so it can find a match that the sync left alone. You can search for any other video there too, and **History** has **Match again by hand** for subtitles that were moved.
 
 1. Press play and listen for a sentence that's in the list.
 2. Press **Said now** next to that line at the moment it starts.
@@ -52,9 +79,13 @@ If the lines are right at the start but wrong near the end, mark a second line n
 | --- | --- |
 | Speech model | How well words are recognized. It's downloaded from huggingface.co the first time (75, 142 or 466 MB) and checked against its published checksum. Until it's there, the plugin compares speech with lines, which needs no download. |
 | Turn speech into text on | The graphics card, the processor, or whichever is faster on this server. |
-| Processor threads | 0 uses half of them, at most 4. |
+| Processor threads | Shared by the subtitles that a sync checks at the same time; a single fix that someone asks for gets all of them. 0 uses at most half of the processor, and at most 4 for each subtitle. |
+| Subtitles checked at the same time | **Automatic** looks at the processor threads and the available memory and picks 1 to 4. You can also choose 1 to 8. Only one uses the graphics card at a time; the others read audio and look for speech meanwhile. More helps most when reading the videos is slow, such as over a network. |
+| Days that a fix can be undone | 30. After that, a fix leaves the history and its kept original is deleted; the moved subtitles stay. 0 has no time limit. At most the newest 2,000 fixes are kept. |
 | Only administrators can fix subtitles | Off by default: everyone can fix the subtitles of videos they can see, and a fix counts for everyone. |
 | Always show the option in the ⋮ menu too | Also when the report window offers it. |
+| Check new movies and episodes by themselves | Off by default. See [New movies and episodes](#new-movies-and-episodes). |
+| Subtitle languages | All by default. See [Only some languages](#only-some-languages). |
 
 Audio is processed on the server and never sent anywhere.
 
@@ -64,6 +95,8 @@ The speech engine uses Vulkan, which works with Intel, NVIDIA and AMD cards. In 
 
 - **Intel and AMD:** pass `/dev/dri` to the container. The drivers are part of Jellyfin's ffmpeg package.
 - **NVIDIA:** use the NVIDIA runtime with `NVIDIA_DRIVER_CAPABILITIES=all`. The usual `compute,video,utility` leaves Vulkan out.
+
+A virtual machine that hides AVX2 from its programs, as Proxmox's default processor types do, can use the card too. Giving it the processor type `host` still makes everything that runs on the processor faster.
 
 Without a usable card, or if its driver fails, the processor does the work. If a driver ever takes Jellyfin down, the plugin notices after the restart and stops using the card until you press **Try the graphics card again**.
 

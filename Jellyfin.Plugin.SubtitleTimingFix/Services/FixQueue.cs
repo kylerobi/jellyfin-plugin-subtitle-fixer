@@ -26,10 +26,29 @@ public sealed class FixJob
 
     public Change? Change { get; set; }
 
+    /// <summary>Gets or sets the track that has the moved subtitles.</summary>
+    public string? TrackId { get; set; }
+
     public DateTime Finished { get; set; } = DateTime.MaxValue;
 }
 
-/// <summary>Fixes one track at a time, so listening never takes more than its share of the server.</summary>
+/// <summary>How checking one track of many ended.</summary>
+public enum FixOutcome
+{
+    /// <summary>It was off and has been moved.</summary>
+    Moved,
+
+    /// <summary>It was fine.</summary>
+    OnTime,
+
+    /// <summary>It couldn't be matched and was left alone.</summary>
+    NoMatch,
+
+    /// <summary>Something couldn't be read or written.</summary>
+    Problem
+}
+
+/// <summary>Fixes a few tracks at a time, as many as the settings allow, so listening never takes more than its share of the server.</summary>
 public sealed class FixQueue(
     SubtitleStore store,
     AudioReader audio,
@@ -40,15 +59,56 @@ public sealed class FixQueue(
     ILogger<FixQueue> logger)
 {
     private const int MostWaiting = 50;
+    private const int Most = 8;
     private readonly ConcurrentDictionary<Guid, FixJob> _jobs = new();
-    private readonly SemaphoreSlim _one = new(1, 1);
+    private Lanes? _made;
+    private int _comparing;
+    private (DateTime When, Specs Specs)? _specs;
+    private static readonly Lock First = new();
+    private readonly Lock _measure = new();
     private readonly Lock _lock = new();
 
     private static string LibraryFolder => Path.GetDirectoryName(typeof(Plugin).Assembly.Location)!;
 
-    private static int Threads => Plugin.Instance?.Configuration.Threads is > 0 and var chosen
-        ? Math.Min(chosen, Environment.ProcessorCount)
-        : Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+    private Lanes Turns => LazyInitializer.EnsureInitialized(ref _made, () => new Lanes(() => Together));
+
+    /// <summary>Gets how many subtitles may be worked on at the same time.</summary>
+    public int Together => Plugin.Instance?.Configuration.Together is > 0 and var chosen ? Math.Min(chosen, Most) : Automatic;
+
+    /// <summary>Gets the number that suits this server.</summary>
+    private int Automatic => Server().Choose(ModelStore.Chosen.Megabytes);
+
+    /// <summary>What the server has. Measured while nothing runs, because running ones use some of it themselves.</summary>
+    private Specs Server()
+    {
+        var idle = (_made?.Running ?? 0) == 0; // not inside the lock: the turns ask for this number inside theirs
+        lock (_measure)
+        {
+            if (_specs is not { } known || (idle && known.When < DateTime.UtcNow.AddSeconds(-30)))
+            {
+                _specs = known = (DateTime.UtcNow, Specs.Read());
+            }
+
+            return known.Specs;
+        }
+    }
+
+    /// <summary>What the settings page says about working on several at the same time.</summary>
+    public object TogetherInfo()
+    {
+        var server = Server();
+        return new { Now = Together, Automatic, server.Processors, server.FreeMegabytes };
+    }
+
+    /// <summary>The processor threads for one subtitle.</summary>
+    /// <param name="share">Whether to share them with the others that are worked on now. Not when a person is waiting for it.</param>
+    private int Threads(bool share)
+    {
+        var running = share ? Math.Max(1, Turns.Running) : 1;
+        return Plugin.Instance?.Configuration.Threads is > 0 and var chosen
+            ? Math.Max(1, Math.Min(chosen, Environment.ProcessorCount) / running)
+            : Math.Clamp(Environment.ProcessorCount / 2 / running, 1, 4);
+    }
 
     public FixJob? Find(Guid id) => _jobs.GetValueOrDefault(id);
 
@@ -82,9 +142,10 @@ public sealed class FixQueue(
 
     private async Task RunAsync(FixJob job, Track track, CancellationToken stopping)
     {
+        IDisposable turn;
         try
         {
-            await _one.WaitAsync(stopping).ConfigureAwait(false);
+            turn = await Turns.EnterAsync(store.Target(track), true, stopping).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -124,7 +185,7 @@ public sealed class FixQueue(
         finally
         {
             job.Finished = DateTime.UtcNow;
-            _one.Release();
+            turn.Dispose();
         }
     }
 
@@ -135,27 +196,17 @@ public sealed class FixQueue(
             throw new PlatformNotSupportedException("This plugin can only listen to audio when Jellyfin runs on Linux (x64 or arm64). An administrator can still move the subtitles by hand.");
         }
 
-        var original = await store.ReadAsync(track, cancellationToken).ConfigureAwait(false);
-        var cues = SubtitleDocument.Parse(original).Cues;
-        var voice = PickAudio(track) ?? throw new NoMatchException("This video has no audio.");
-        var spoken = Code(voice.Language);
-        var written = Code(track.Stream.Language);
-        var words = spoken is null || written is null || spoken == written;
+        var (original, cues, request) = await PrepareAsync(track, false, cancellationToken).ConfigureAwait(false);
 
         // The first time, the speech model still has to come from the internet, which can take long. Try without it meanwhile.
-        var download = words ? models.Start(ModelStore.Chosen) : null;
+        var download = request.CompareWords ? models.Start(ModelStore.Chosen) : null;
         var model = download is { IsCompletedSuccessfully: true } ? await download.ConfigureAwait(false) : null;
 
         job.Message = "Listening to the audio…";
-        var request = new AlignRequest(
-            (track.Source.RunTimeTicks ?? 0) / (double)TimeSpan.TicksPerSecond,
-            spoken ?? "auto",
-            words,
-            (start, length, token) => audio.SamplesAsync(track.Source.Path, track.IndexInFile(voice), start, length, token));
         Alignment alignment;
         try
         {
-            alignment = await AlignAsync(cues, request, model, cancellationToken).ConfigureAwait(false);
+            alignment = await AlignAsync(cues, request, model, false, cancellationToken).ConfigureAwait(false);
         }
         catch (NoMatchException) when (model is null && download is not null)
         {
@@ -174,27 +225,120 @@ public sealed class FixQueue(
             }
 
             job.Message = "Listening to the audio…";
-            alignment = await AlignAsync(cues, request, model, cancellationToken).ConfigureAwait(false);
+            alignment = await AlignAsync(cues, request, model, false, cancellationToken).ConfigureAwait(false);
         }
 
-        if (alignment.Scale == 1 && Math.Abs(alignment.Offset) < 0.15)
+        if (alignment.Points is null && alignment.Scale == 1 && Math.Abs(alignment.Offset) < 0.15)
         {
             job.Message = "These subtitles are already on time, so nothing was changed.";
+            store.RemoveFailure(track.Key);
         }
         else
         {
             job.Message = "Saving…";
             job.Change = await store.SaveAsync(track, original, alignment, false, job.UserId, cancellationToken).ConfigureAwait(false);
+            job.TrackId = track.IdAfter(job.Change);
             job.Message = Describe(job.Change);
         }
 
-        if (model is not null && gpu.ShouldCompare())
+        if (model is not null && gpu.ShouldCompare() && Interlocked.Exchange(ref _comparing, 1) == 0)
         {
             _ = Task.Run(() => CompareAsync(request, cues, model, lifetime.ApplicationStopping), CancellationToken.None);
         }
     }
 
-    private async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, string? model, CancellationToken cancellationToken)
+    /// <summary>Checks one of many tracks, and moves it if it's off by enough to notice.</summary>
+    public async Task<FixOutcome> CheckAsync(Track track, SyncRequest sync, CancellationToken cancellationToken)
+    {
+        using var turn = await Turns.EnterAsync(store.Target(track), false, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!SpeechEngine.Supported)
+            {
+                return FixOutcome.Problem;
+            }
+
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            limit.CancelAfter(TimeSpan.FromMinutes(20));
+            var (original, cues, request) = await PrepareAsync(track, true, limit.Token).ConfigureAwait(false);
+            var path = ModelStore.PathOf(ModelStore.Chosen);
+            var model = request.CompareWords && File.Exists(path) ? path : null;
+            var alignment = await AlignAsync(cues, request, model, true, limit.Token).ConfigureAwait(false);
+            if (model is not null && gpu.ShouldCompare() && Interlocked.Exchange(ref _comparing, 1) == 0)
+            {
+                _ = Task.Run(() => CompareAsync(request, cues, model, lifetime.ApplicationStopping), CancellationToken.None);
+            }
+
+            // The biggest difference anywhere in the video, because another speed can be right in one place.
+            var most = cues.Max(c => Math.Abs(alignment.Off(c.Start)));
+            if (most < BulkSync.Least)
+            {
+                store.RemoveFailure(track.Key);
+                return FixOutcome.OnTime;
+            }
+
+            await store.SaveAsync(track, original, alignment, false, sync.UserId, limit.Token, sync).ConfigureAwait(false);
+            return FixOutcome.Moved;
+        }
+        catch (TooFewLinesException)
+        {
+            return FixOutcome.NoMatch; // signs or a few words; nothing to do by hand either
+        }
+        catch (NoMatchException ex)
+        {
+            logger.LogInformation("No match for {Title} ({Track}): {Reason}", track.Title, track.Name, ex.Message);
+            store.AddFailure(track, ex.Message);
+            return FixOutcome.NoMatch;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Couldn't check the subtitles of {Title} ({Track})", track.Title, track.Name);
+            return FixOutcome.Problem;
+        }
+    }
+
+    private async Task<(byte[] Original, IReadOnlyList<Cue> Cues, AlignRequest Request)> PrepareAsync(Track track, bool many, CancellationToken cancellationToken)
+    {
+        var original = await store.ReadAsync(track, cancellationToken).ConfigureAwait(false);
+        var cues = SubtitleDocument.Parse(original).Cues;
+        var voice = PickAudio(track) ?? throw new NoMatchException("This video has no audio.");
+        var spoken = Code(voice.Language);
+        var written = Code(track.Stream.Language);
+        var request = new AlignRequest(
+            (track.Source.RunTimeTicks ?? 0) / (double)TimeSpan.TicksPerSecond,
+            spoken ?? "auto",
+            spoken is null || written is null || spoken == written,
+            (start, length, token) => audio.SamplesAsync(track.Source.Path, track.IndexInFile(voice), start, length, token),
+            many);
+        return (original, cues, request);
+    }
+
+    /// <summary>What turns speech into text, and what is busy right now, for the settings page.</summary>
+    public object Using()
+    {
+        var setting = Plugin.Instance?.Configuration.Processor;
+        var speed = gpu.Read();
+        var known = SpeechEngine.GpuFound || SpeechEngine.NoGpu || setting == "cpu" || speed.GpuProblem is not null;
+        bool? card = known ? SpeechEngine.GpuFound && gpu.UseGpu() : null;
+        return new
+        {
+            Gpu = card,
+            Why = card switch
+            {
+                null => "Which one is known after the first check since Jellyfin started.",
+                true => setting == "gpu" ? "As chosen in Settings." : speed.Cpu is null ? "It's compared with the processor after the first fix." : "It's the faster one on this server.",
+                false => setting == "cpu" ? "As chosen in Settings."
+                    : speed.GpuProblem ?? (SpeechEngine.NoGpu ? "No graphics card that can do this was found." : "It's the faster one on this server.")
+            },
+            SpeechEngine.Doing
+        };
+    }
+
+    private async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, string? model, bool share, CancellationToken cancellationToken)
     {
         void Log(string line) => logger.LogInformation("{Line}", line);
         using (var engine = FirstEngine())
@@ -207,10 +351,9 @@ public sealed class FixQueue(
 
         if (SpeechEngine.GpuFound && gpu.UseGpu())
         {
-            GpuChoice.MarkBusy();
             try
             {
-                using var engine = Engine(model, true);
+                using var engine = Engine(model, true, share);
                 return await new Aligner(engine, Log).AlignAsync(cues, request, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not (NoMatchException or OperationCanceledException or IOException))
@@ -218,13 +361,9 @@ public sealed class FixQueue(
                 logger.LogWarning(ex, "The graphics card couldn't be used, so the processor does it");
                 gpu.Write(gpu.Read() with { GpuProblem = "The graphics card couldn't be used: " + ex.Message });
             }
-            finally
-            {
-                GpuChoice.ClearBusy();
-            }
         }
 
-        using (var engine = Engine(model, false))
+        using (var engine = Engine(model, false, share))
         {
             return await new Aligner(engine, Log).AlignAsync(cues, request, cancellationToken).ConfigureAwait(false);
         }
@@ -233,9 +372,10 @@ public sealed class FixQueue(
     /// <summary>Times the graphics card and the processor on the same half minute, start-up included.</summary>
     private async Task CompareAsync(AlignRequest request, IReadOnlyList<Cue> cues, string model, CancellationToken stopping)
     {
+        IDisposable turn;
         try
         {
-            await _one.WaitAsync(stopping).ConfigureAwait(false);
+            turn = await Turns.EnterAsync(null, false, stopping).ConfigureAwait(false); // nothing else may disturb the measurement
         }
         catch (OperationCanceledException)
         {
@@ -259,16 +399,7 @@ public sealed class FixQueue(
                 return Math.Round(watch.Elapsed.TotalSeconds, 2);
             }
 
-            GpuChoice.MarkBusy();
-            double card;
-            try
-            {
-                card = await TimeAsync(true).ConfigureAwait(false);
-            }
-            finally
-            {
-                GpuChoice.ClearBusy();
-            }
+            var card = await TimeAsync(true).ConfigureAwait(false);
 
             if (!SpeechEngine.GpuFound)
             {
@@ -285,40 +416,55 @@ public sealed class FixQueue(
         }
         finally
         {
-            _one.Release();
+            Volatile.Write(ref _comparing, 0);
+            turn.Dispose();
         }
     }
 
     /// <summary>An engine that only detects voices. The first one also loads the graphics drivers, which is where a bad one would crash.</summary>
     private SpeechEngine FirstEngine()
     {
-        SpeechEngine.AllowGpu = Plugin.Instance?.Configuration.Processor != "cpu" && gpu.Read().GpuProblem is null;
-        if (!SpeechEngine.AllowGpu)
+        if (SpeechEngine.Loaded)
         {
             return Engine(null, false);
         }
 
-        GpuChoice.MarkBusy();
-        try
+        lock (First)
         {
-            return Engine(null, false);
-        }
-        finally
-        {
-            GpuChoice.ClearBusy();
+            SpeechEngine.AllowGpu = Plugin.Instance?.Configuration.Processor != "cpu" && gpu.Read().GpuProblem is null;
+            SpeechEngine.GpuInUse = busy => (busy ? (Action)GpuChoice.MarkBusy : GpuChoice.ClearBusy)();
+            if (SpeechEngine.Loaded || !SpeechEngine.AllowGpu)
+            {
+                return Engine(null, false);
+            }
+
+            GpuChoice.MarkBusy();
+            try
+            {
+                return Engine(null, false);
+            }
+            finally
+            {
+                GpuChoice.ClearBusy();
+            }
         }
     }
 
-    private static SpeechEngine Engine(string? model, bool useGpu)
-        => new(VoiceModel(), model, ModelStore.Chosen.Heads, Threads, useGpu, LibraryFolder);
+    private SpeechEngine Engine(string? model, bool useGpu, bool share = false)
+        => new(VoiceModel(), model, ModelStore.Chosen.Heads, Threads(share), useGpu, LibraryFolder);
 
     /// <summary>The voice detector's file, taken out of the plugin the first time.</summary>
     private static string VoiceModel()
     {
         const string Name = "silero-v6.2.0.bin";
         var path = Path.Combine(Plugin.DataFolder, "models", Name);
-        if (!File.Exists(path))
+        lock (First)
         {
+            if (File.Exists(path))
+            {
+                return path;
+            }
+
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             using var source = typeof(Plugin).Assembly.GetManifestResourceStream($"{typeof(Plugin).Namespace}.{Name}")!;
             using (var target = File.Create(path + ".part"))
@@ -358,14 +504,27 @@ public sealed class FixQueue(
         return code switch { "nb" or "nob" => "no", "iw" => "he", "fil" => "tl", "yue" or "cmn" => "zh", _ => code };
     }
 
-    public static string Describe(Change change)
+    /// <summary>Whether the administrator wants subtitles in this language checked when nobody picked them.</summary>
+    public bool IsWanted(Track track)
     {
-        var offset = Math.Abs(change.Offset).ToString("0.0", CultureInfo.InvariantCulture);
-        var moved = change.Scale == 1
-            ? $"Moved {offset} seconds {(change.Offset > 0 ? "later" : "earlier")}."
-            : $"Changed the speed to match this video and moved {offset} seconds {(change.Offset > 0 ? "later" : "earlier")}.";
-        return moved + (change.Created
+        var wanted = Plugin.Instance?.Configuration.Languages;
+        return wanted is null or [] || wanted.Any(w => Code(w) == Code(track.Stream.Language));
+    }
+
+    public static string Describe(Change change)
+        => DescribeMove(change) + (change.Created
             ? " Saved as a new subtitle track named \"Timing fixed\"; pick it in the player."
             : " Start the video again to see the difference.");
+
+    /// <summary>What was changed, without what to do next.</summary>
+    public static string DescribeMove(Change change)
+    {
+        static string By(double offset) => $"{Math.Abs(offset).ToString("0.0", CultureInfo.InvariantCulture)} seconds {(offset > 0 ? "later" : "earlier")}";
+        var offset = Math.Abs(change.Offset).ToString("0.0", CultureInfo.InvariantCulture);
+        return change.OffsetEnd is { } end
+            ? $"Moved {By(change.Offset)} at the start and {By(end)} at the end, with the lines in between matched along the way."
+            : change.Scale == 1
+            ? $"Moved {offset} seconds {(change.Offset > 0 ? "later" : "earlier")}."
+            : $"Changed the speed to match this video and moved {offset} seconds {(change.Offset > 0 ? "later" : "earlier")}.";
     }
 }

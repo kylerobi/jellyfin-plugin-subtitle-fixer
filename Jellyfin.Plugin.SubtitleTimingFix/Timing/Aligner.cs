@@ -7,17 +7,56 @@ namespace Jellyfin.Plugin.SubtitleTimingFix.Timing;
 /// <param name="Offset">Seconds to add.</param>
 /// <param name="ByWords">True when lines were recognized, false when the pattern of speech was used.</param>
 /// <param name="SecondsHeard">How much audio was turned into text or checked for voices.</param>
-public sealed record Alignment(double Scale, double Offset, bool ByWords, double SecondsHeard);
+/// <param name="Points">Set when the difference changes along the video: how far to move there, evenly in between. Replaces Scale and Offset.</param>
+public sealed record Alignment(double Scale, double Offset, bool ByWords, double SecondsHeard, IReadOnlyList<ShiftPoint>? Points = null)
+{
+    /// <summary>The new time.</summary>
+    public double Apply(double time)
+    {
+        if (Points is null)
+        {
+            return (time * Scale) + Offset;
+        }
+
+        if (time <= Points[0].Time)
+        {
+            return time + Points[0].Offset;
+        }
+
+        for (var i = 1; i < Points.Count; i++)
+        {
+            var (a, b) = (Points[i - 1], Points[i]);
+            if (time < b.Time)
+            {
+                return time + a.Offset + ((b.Offset - a.Offset) * (time - a.Time) / (b.Time - a.Time));
+            }
+        }
+
+        return time + Points[^1].Offset;
+    }
+
+    /// <summary>How far a time moves.</summary>
+    public double Off(double time) => Apply(time) - time;
+}
+
+/// <summary>How far to move the subtitles at one place.</summary>
+/// <param name="Time">The time in the subtitle file.</param>
+/// <param name="Offset">Seconds to add there.</param>
+public readonly record struct ShiftPoint(double Time, double Offset);
 
 /// <summary>The subtitles couldn't be matched to the audio. The message is shown to the user.</summary>
-public sealed class NoMatchException(string message) : Exception(message);
+public class NoMatchException(string message) : Exception(message);
+
+/// <summary>There is too little text to match, by the plugin or by hand.</summary>
+public sealed class TooFewLinesException() : NoMatchException("These subtitles have too few spoken lines to match.");
 
 /// <summary>What the aligner needs to know about a video.</summary>
 /// <param name="Duration">Length in seconds, or 0 if unknown.</param>
 /// <param name="SpeechLanguage">Two-letter code for the audio, or "auto".</param>
 /// <param name="CompareWords">Whether the subtitles may be in the language that is spoken.</param>
 /// <param name="ReadAudio">Reads 16 kHz samples: start and length in seconds.</param>
-public sealed record AlignRequest(double Duration, string SpeechLanguage, bool CompareWords, Func<double, double, CancellationToken, Task<float[]>> ReadAudio);
+/// <param name="Many">One of many that nobody looks at: try the speech pattern first, which is several times faster, and only trust it when it's the same all through the video.</param>
+public sealed record AlignRequest(double Duration, string SpeechLanguage, bool CompareWords, Func<double, double, CancellationToken, Task<float[]>> ReadAudio, bool Many = false);
 
 /// <summary>
 /// Works out how far off subtitles are while listening to as little audio as possible: a sentence near the start, another
@@ -30,8 +69,20 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
     /// <summary>Differences this small between the start and the end are measuring noise.</summary>
     private const double Same = 0.45;
 
-    /// <summary>Up to this difference, moving by the average is worth it when the subtitles are off by much more.</summary>
-    private const double Uneven = 1.2;
+    /// <summary>A change up to this much is spread evenly when it isn't known where it happens.</summary>
+    private const double Uneven = 1.5;
+
+    /// <summary>Knowing where the difference changes to this many seconds is enough.</summary>
+    private const double Narrow = 60;
+
+    /// <summary>In a stretch up to this long, the place can be found by when people talk.</summary>
+    private const double Findable = 900;
+
+    /// <summary>How many more places to listen at when the difference changes along the video.</summary>
+    private const int MostBetween = 14;
+
+    /// <summary>Seconds of audio turned into text after which it settles for what it knows.</summary>
+    private const double MostHeard = 600;
 
     /// <summary>The speech pattern needs at least this many lines to go by.</summary>
     private const int MinLines = 20;
@@ -43,7 +94,24 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
         var spoken = cues.Where(c => c.Spoken).ToList();
         if (spoken.Count < 5)
         {
-            throw new NoMatchException("These subtitles have too few spoken lines to match.");
+            throw new TooFewLinesException();
+        }
+
+        if (request.Many)
+        {
+            try
+            {
+                return await BySpeechAsync(spoken, request, cancellationToken).ConfigureAwait(false);
+            }
+            catch (NoMatchException) when (request.CompareWords && engine.CanRead)
+            {
+                if (await ByWordsAsync(spoken, request, cancellationToken).ConfigureAwait(false) is { } found)
+                {
+                    return found;
+                }
+
+                throw;
+            }
         }
 
         if (request.CompareWords && engine.CanRead)
@@ -101,25 +169,149 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
             }
         }
 
-        // Not even all the way through, but moving them still makes every part much better than it is now.
-        if (Math.Abs(drift) <= Uneven && Math.Min(Math.Abs(start.Offset), Math.Abs(end.Offset)) >= 4 * Math.Abs(drift))
+        if (await AlongAsync(cues, request, start, end, cancellationToken).ConfigureAwait(false) is { } along)
         {
-            return new Alignment(1, (start.Offset + end.Offset) / 2, true, _heard);
+            return along;
         }
 
-        throw new NoMatchException(FormattableString.Invariant($"These subtitles are for a different version of this video: they are off by {start.Offset:0.0} s near the start and {end.Offset:0.0} s near the end."));
+        throw new NoMatchException(FormattableString.Invariant($"These subtitles are for a different version of this video: they are off by {start.Offset:0.0} s near the start and {end.Offset:0.0} s near the end, and it isn't clear where that changes."));
+    }
+
+    /// <summary>
+    /// The difference isn't the same everywhere: the video plays at an unusual speed, or a moment was cut or added. Listens
+    /// at more places in between until it's known how the difference changes, and moves every line by what fits there.
+    /// </summary>
+    private async Task<Alignment?> AlongAsync(List<Cue> cues, AlignRequest request, MatchPoint start, MatchPoint end, CancellationToken cancellationToken)
+    {
+        var points = new List<MatchPoint> { start, end };
+        var silent = new HashSet<MatchPoint>(); // nothing was recognized between this one and the next
+        for (var tries = 0; tries < MostBetween && _heard < MostHeard; tries++)
+        {
+            // The longest stretch where the difference changes, and that can still be made shorter.
+            var i = Enumerable.Range(0, points.Count - 1)
+                .Where(n => !silent.Contains(points[n]) && points[n + 1].SubtitleTime - points[n].SubtitleTime > Narrow && Math.Abs(points[n + 1].Offset - points[n].Offset) > Same)
+                .OrderByDescending(n => points[n + 1].SubtitleTime - points[n].SubtitleTime)
+                .DefaultIfEmpty(-1).First();
+            if (i < 0)
+            {
+                break;
+            }
+
+            var (a, b) = (points[i], points[i + 1]);
+            var length = b.SubtitleTime - a.SubtitleTime;
+            var center = (a.SubtitleTime + a.Offset + b.SubtitleTime + b.Offset) / 2;
+            var found = await FindNearAsync(cues, request, [center, center - (length * 0.2), center + (length * 0.2)], cancellationToken, Math.Clamp(length * 0.4, Clip + 5, 150),
+                m => m.SubtitleTime > a.SubtitleTime + 8 && m.SubtitleTime < b.SubtitleTime - 8).ConfigureAwait(false);
+            if (found is null)
+            {
+                silent.Add(a);
+            }
+            else
+            {
+                points.Insert(i + 1, found);
+            }
+        }
+
+        // One place that disagrees with everything around it was misheard, or is too short to matter.
+        for (var i = points.Count - 1; i >= 0 && points.Count > 2; i--)
+        {
+            var before = i > 0 && !Changes(points[i - 1], points[i]);
+            var after = i < points.Count - 1 && !Changes(points[i], points[i + 1]);
+            var rest = i == 0 ? !Changes(points[1], points[2]) : i == points.Count - 1 ? !Changes(points[i - 2], points[i - 1]) : !Changes(points[i - 1], points[i + 1]);
+            if (!before && !after && rest)
+            {
+                points.RemoveAt(i);
+            }
+        }
+
+        log?.Invoke("Along the video: " + string.Join(", ", points.Select(p => FormattableString.Invariant($"{p.SubtitleTime:0} s {p.Offset:+0.00;-0.00}"))));
+        if (points.Max(p => p.Offset) - points.Min(p => p.Offset) <= Same)
+        {
+            return new Alignment(1, Numbers.Median(points.Select(p => p.Offset)), true, _heard);
+        }
+
+        var shifts = new List<ShiftPoint>();
+        for (var i = 0; i < points.Count; i++)
+        {
+            shifts.Add(new ShiftPoint(points[i].SubtitleTime, points[i].Offset));
+            if (i == points.Count - 1 || !Changes(points[i], points[i + 1]))
+            {
+                continue;
+            }
+
+            var (a, b) = (points[i], points[i + 1]);
+            var jump = b.Offset - a.Offset;
+            var inside = cues.Where(c => c.Start >= a.SubtitleTime - 5 && c.Start <= b.SubtitleTime + 5).ToList();
+            if (b.SubtitleTime - a.SubtitleTime > Findable || inside.Count < 2)
+            {
+                if (Math.Abs(jump) > Uneven)
+                {
+                    return null; // too many lines would end up wrong
+                }
+
+                continue; // little by little, so nothing is off by more than a part of it
+            }
+
+            if (await JumpAsync(inside, a.Offset, b.Offset, request, cancellationToken).ConfigureAwait(false) is not var (last, next))
+            {
+                return null; // these lines belong to a scene this video doesn't have
+            }
+
+            log?.Invoke(FormattableString.Invariant($"Jumps {jump:+0.00;-0.00} s between {last.End:0.0} and {next.Start:0.0} s"));
+            shifts[^1] = new ShiftPoint(Math.Min(a.SubtitleTime, last.End), a.Offset);
+            shifts.Add(new ShiftPoint(last.End, a.Offset));
+            shifts.Add(new ShiftPoint(Math.Max(next.Start, last.End + 0.001), b.Offset));
+        }
+
+        return new Alignment(1, start.Offset, true, _heard, shifts);
+
+        static bool Changes(MatchPoint a, MatchPoint b) => Math.Abs(a.Offset - b.Offset) > Same;
+    }
+
+    /// <summary>
+    /// Finds the two lines between which the difference jumps: lines before it should appear when someone starts talking with
+    /// the first difference, and lines after it with the second. Pauses are preferred, since cuts are rarely in mid-sentence.
+    /// Null when lines would end up in another order everywhere.
+    /// </summary>
+    private async Task<(Cue Last, Cue Next)?> JumpAsync(List<Cue> lines, double before, double after, AlignRequest request, CancellationToken cancellationToken)
+    {
+        var from = Math.Max(0, lines[0].Start + Math.Min(before, after) - 3);
+        var samples = await request.ReadAudio(from, lines[^1].Start + Math.Max(before, after) + 3 - from, cancellationToken).ConfigureAwait(false);
+        var starts = engine.FindSpeech(samples).Select(s => s.Start + from).ToList();
+        double Miss(Cue line, double offset) => starts.Count == 0 ? 0 : Math.Min(0.8, starts.Min(s => Math.Abs(s - line.Start - offset)));
+
+        var cost = lines.Skip(1).Sum(l => Miss(l, after)) + Miss(lines[0], before);
+        var best = (At: -1, Cost: double.MaxValue);
+        for (var i = 0; i < lines.Count - 1; i++)
+        {
+            // The jump comes after line i.
+            if (i > 0)
+            {
+                cost += Miss(lines[i], before) - Miss(lines[i], after);
+            }
+
+            // What's left of the pause in the video.
+            var pause = lines[i + 1].Start + after - lines[i].End - before;
+            var withPause = cost - (Math.Clamp(pause, -4, 4) * 0.15);
+            var inOrder = lines[i + 1].Start + after > lines[i].Start + before + 0.3;
+            if (inOrder && withPause < best.Cost)
+            {
+                best = (i, withPause);
+            }
+        }
+
+        return best.At < 0 ? null : (lines[best.At], lines[best.At + 1]);
     }
 
     /// <summary>Listens around these times in the audio, one after the other, until a line is recognized.</summary>
-    private async Task<MatchPoint?> FindNearAsync(List<Cue> cues, AlignRequest request, double[] times, CancellationToken cancellationToken)
+    private async Task<MatchPoint?> FindNearAsync(List<Cue> cues, AlignRequest request, double[] times, CancellationToken cancellationToken, double look = 150, Func<MatchPoint, bool>? fits = null)
     {
         var unclear = new List<double>();
         foreach (var time in times)
         {
             // Checking for voices costs almost nothing, so use it to pick the half minute with the most talking.
-            const double Look = 150;
-            var from = Clamp(time - 15, request.Duration - Look);
-            var samples = await request.ReadAudio(from, Look, cancellationToken).ConfigureAwait(false);
+            var from = Clamp(look == 150 ? time - 15 : time - (look / 2), request.Duration - look);
+            var samples = await request.ReadAudio(from, look, cancellationToken).ConfigureAwait(false);
             var speech = engine.FindSpeech(samples);
             if (speech.Count == 0)
             {
@@ -138,7 +330,7 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
             _heard += Clip;
             var match = TextMatcher.Find(words.Select(w => w with { Start = w.Start + from + at }).ToList(), cues);
             log?.Invoke(FormattableString.Invariant($"Listened at {from + at:0} s: {words.Count} words, ") + (match is null ? "no clear match" : FormattableString.Invariant($"{match.Lines} lines, {match.Offset:+0.00;-0.00} s")));
-            if (match is not null)
+            if (match is not null && fits?.Invoke(match) != false)
             {
                 return match;
             }
@@ -190,7 +382,7 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
 
             var fit = SpeechTimer.Fit(parts, cues, 120);
             log?.Invoke(FormattableString.Invariant($"Speech pattern over {parts.Count} parts: x{fit.Scale:0.#####} {fit.Offset:+0.00;-0.00} s, score {fit.Score:0.00}, lead {fit.Lead:0.0}, {fit.Agreeing} agree, {fit.Lines} lines"));
-            if (IsClear(fit, parts.Count))
+            if (IsClear(fit, parts.Count) && (!request.Many || fit.Agreeing >= Math.Ceiling(parts.Count * 0.75)))
             {
                 return new Alignment(fit.Scale, fit.Offset, false, _heard);
             }
