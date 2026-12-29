@@ -12,6 +12,7 @@ Jellyfin plugin (C#, `Jellyfin.Plugin.SubtitleTimingFix/`) that moves subtitles 
 - `GpuChoice` keeps the measured speeds and a "busy" file, so a driver crash that takes Jellyfin down turns the graphics card off.
 - **Stream numbers:** Jellyfin 12 counts external subtitles first, so its indexes change when a subtitle is added, and they aren't ffmpeg's. Use `Track.IndexInFile` for ffmpeg and `Track.Id` for requests.
 - Jellyfin's API leaves out null values, so in the web files test with `!x`, not `x === null`.
+- **whisper.cpp can end the whole process** (a failed WHISPER_ASSERT takes Jellyfin down, no exception): timing words (DTW) in under 0.16 s of audio does. `SpeechEngine.ReadAsync` avoids it with a single segment, a word limit and a minimum clip length; keep all three. After changing whisper.cpp or these options, run hundreds of clips through it.
 - Jellyfin's Docker image has no libgomp (shipped in `runtimes/`), and its Vulkan loader and Intel/AMD drivers are in `/usr/lib/jellyfin-ffmpeg/lib`.
 - No Windows native libraries in the zip: Jellyfin tries to load every `.dll` it finds.
 - The settings page and `client.js` must show file names and titles with `textContent` only.

@@ -87,6 +87,11 @@ public sealed class SpeechEngine : IDisposable
     /// <param name="cancellationToken">Stops listening.</param>
     public async Task<IReadOnlyList<HeardWord>> ReadAsync(ReadOnlyMemory<float> samples, string language, CancellationToken cancellationToken)
     {
+        if (samples.Length < SampleRate)
+        {
+            return []; // too short for whisper.cpp to time words in, see below
+        }
+
         _expectGpu = _useGpu;
         Doing = _useGpu && GpuFound ? "gpu" : "cpu";
         _words ??= WhisperFactory.FromPath(
@@ -99,6 +104,11 @@ public sealed class SpeechEngine : IDisposable
             .WithThreads(_threads)
             .WithNoContext()
             .WithTokenTimestamps()
+            // whisper.cpp ends the whole process (so Jellyfin) when it times words in less than 0.16 s of audio, and it cuts the
+            // clip there when the first sentence it hears seems to be that short. As a single segment it always times the
+            // whole clip. The limit on words makes sure that a clip on which it keeps repeating itself ends the same way.
+            .WithSingleSegment()
+            .WithMaxTokensPerSegment(200)
             .WithTemperatureInc(0) // no second tries: another place in the audio is a better use of the time
             .Build();
         await using (processor.ConfigureAwait(false))
