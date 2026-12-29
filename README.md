@@ -65,7 +65,7 @@ Under **Settings → Subtitle languages** you can limit new videos, seasons, sho
 
 ## Match by hand
 
-The **Sync now** tab also lists what the plugin couldn't match, with **Match by hand**. You can search for any other video there too, and **History** has **Match again by hand** for subtitles that were moved.
+The **Sync now** tab also lists what the plugin couldn't match, with **Try again** and **Match by hand**. A single try is a little less strict than a sync of many, so it can find a match that the sync left alone. You can search for any other video there too, and **History** has **Match again by hand** for subtitles that were moved.
 
 1. Press play and listen for a sentence that's in the list.
 2. Press **Said now** next to that line at the moment it starts.

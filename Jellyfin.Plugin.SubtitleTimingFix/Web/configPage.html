@@ -104,6 +104,7 @@
                     <div><h2 class="sectionTitle" style="margin:0">Couldn't be matched</h2></div>
                     <button is="emby-button" type="button" id="ClearFailures" class="raised emby-button" hidden>Clear list</button>
                 </div>
+                <div id="Retried" class="stf-small" role="status" style="margin-bottom:.6em"></div>
                 <div id="Failures" class="stf-list"></div>
 
             <div id="Bench" class="stf-card" hidden>
@@ -326,6 +327,34 @@
                 });
             }
 
+            // What is being tried again, by key. The list can be drawn again meanwhile, so the rows get their text from here.
+            var retries = {};
+            function tryAgain(f) {
+                var mine = retries[f.Key] = { text: 'Starting…' };
+                function say(text) {
+                    mine.text = text;
+                    if (mine.box) mine.box.textContent = text;
+                }
+                function end(text) {
+                    delete retries[f.Key];
+                    $('Retried').textContent = f.Title + ': ' + text;
+                    return loadStatus();
+                }
+                function follow(job) {
+                    if (job.State === 'done' || job.State === 'failed') return end(job.Message);
+                    say(job.State === 'waiting' ? 'Waiting for its turn…' : job.Message);
+                    if (!page.isConnected) return null;
+                    return new Promise(function (go) { setTimeout(go, 1000); }).then(function () { return call('GET', 'Jobs/' + job.Id); }).then(follow);
+                }
+                $('Retried').textContent = '';
+                call('GET', 'Items/' + f.ItemId + '/Tracks').then(function (r) {
+                    var track = r.Tracks.find(function (t) { return t.Key === f.Key; });
+                    return track ? call('POST', 'Items/' + f.ItemId + '/Fix', { Id: track.Id }).then(follow) : end('These subtitles aren\'t there any more.');
+                }).catch(function (e) {
+                    return end(e && e.status === 404 ? 'This video isn\'t there any more.' : e && e.status === 429 ? 'Too many are waiting already. Try again later.' : 'This couldn\'t be done. Try again.');
+                });
+            }
+
             function showFailures(list) {
                 var box = $('Failures');
                 box.textContent = '';
@@ -337,8 +366,22 @@
                 list.slice(0, 100).forEach(function (f) {
                     var row = el('div', 'stf-card stf-row');
                     var text = el('div');
-                    text.append(el('div', '', f.Title + ' · ' + f.TrackName), el('div', 'stf-small', f.Reason));
-                    row.append(text,
+                    var reason = el('div', 'stf-small', f.Reason);
+                    text.append(el('div', '', f.Title + ' · ' + f.TrackName), reason);
+                    var again = button('Try again', function () {
+                        again.disabled = true;
+                        tryAgain(f);
+                        retries[f.Key].box = reason;
+                        reason.textContent = retries[f.Key].text;
+                    });
+                    if (retries[f.Key]) {
+                        again.disabled = true;
+                        retries[f.Key].box = reason;
+                        reason.textContent = retries[f.Key].text;
+                    }
+                    row.append(text);
+                    if (supported) row.append(again);
+                    row.append(
                         button('Match by hand', function () { openVideo(f.ItemId, f.Key.split('/').slice(2).join('/')); }, true),
                         button('Remove', function () { call('POST', 'Admin/Failures/Remove', { Key: f.Key }, null).then(loadStatus); }));
                     box.append(row);
