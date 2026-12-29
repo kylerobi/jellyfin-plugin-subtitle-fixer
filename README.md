@@ -24,8 +24,8 @@ A Jellyfin plugin that moves subtitles that are too early or too late to the rig
 Needs Jellyfin 12.
 
 1. In Jellyfin, open **Dashboard → Plugins → Repositories**, click **+** and add:
-   - Name: `KyleRobi Beta`
-   - URL: `https://raw.githubusercontent.com/kylerobi/jellyfin-plugin-repo/main/manifest-beta.json`
+   - Name: `KyleRobi`
+   - URL: `https://raw.githubusercontent.com/kylerobi/jellyfin-plugin-repo/main/manifest.json`
 2. Install **Subtitle Timing Fix** from the catalog and restart Jellyfin. The download is about 21 MB, because the speech engine comes with it.
 3. Reload the web client.
 
