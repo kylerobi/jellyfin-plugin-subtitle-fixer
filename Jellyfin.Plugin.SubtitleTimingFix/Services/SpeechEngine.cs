@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
 using System.Text;
+using Jellyfin.Plugin.SubtitleTimingFix.Listening;
 using Jellyfin.Plugin.SubtitleTimingFix.Timing;
 using Whisper.net;
 using Whisper.net.LibraryLoader;
@@ -10,6 +11,9 @@ namespace Jellyfin.Plugin.SubtitleTimingFix.Services;
 
 /// <summary>A stretch of the audio in which someone speaks. Times are in seconds.</summary>
 public readonly record struct Speech(double Start, double End);
+
+/// <summary>What was said, and in which language (two-letter code).</summary>
+public sealed record Written(IReadOnlyList<SpokenWord> Words, string Language);
 
 /// <summary>
 /// Listens to audio with whisper.cpp. The voice detector is part of the plugin and always runs on the processor, where it is
@@ -105,15 +109,44 @@ public sealed class SpeechEngine : IDisposable
     /// <param name="cancellationToken">Stops listening.</param>
     public async Task<IReadOnlyList<HeardWord>> ReadAsync(ReadOnlyMemory<float> samples, string language, CancellationToken cancellationToken)
     {
+        var words = new List<HeardWord>();
+        await RunAsync(samples, language, 200, segment => AddWords(segment, words), cancellationToken).ConfigureAwait(false);
+        return words;
+    }
+
+    /// <summary>What is said, the way it's written.</summary>
+    /// <param name="samples">At most 30 seconds of audio.</param>
+    /// <param name="language">Two-letter language code, or "auto".</param>
+    /// <param name="cancellationToken">Stops listening.</param>
+    public async Task<Written> WriteAsync(ReadOnlyMemory<float> samples, string language, CancellationToken cancellationToken)
+    {
+        var words = new List<SpokenWord>();
+        var heard = language;
+        await RunAsync(
+            samples,
+            language,
+            16 + (16 * samples.Length / SampleRate), // more than anyone says; it stops sooner when it keeps repeating itself
+            segment =>
+            {
+                heard = segment.Language;
+                words.AddRange(Lines.Split(segment.Text, Tokens(segment).Select(t => (t.Text!, Time(t))).ToList()));
+            },
+            cancellationToken).ConfigureAwait(false);
+        return new Written(words, heard);
+    }
+
+    private async Task RunAsync(ReadOnlyMemory<float> samples, string language, int most, Action<SegmentData> found, CancellationToken cancellationToken)
+    {
         if (samples.Length < SampleRate)
         {
-            return []; // too short for whisper.cpp to time words in, see below
+            return; // too short for whisper.cpp to time words in, see below
         }
 
         if (!_useGpu)
         {
             Busy[this] = "cpu";
-            return await RecognizeAsync(samples, language, cancellationToken).ConfigureAwait(false);
+            await RecognizeAsync(samples, language, most, found, cancellationToken).ConfigureAwait(false);
+            return;
         }
 
         await GpuLane.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -122,11 +155,10 @@ public sealed class SpeechEngine : IDisposable
             Busy[this] = GpuFound ? "gpu" : "cpu";
             _sawGpu = _words is not null && GpuFound; // it's only said when the model is loaded
             GpuInUse?.Invoke(true);
-            var words = await RecognizeAsync(samples, language, cancellationToken).ConfigureAwait(false);
+            await RecognizeAsync(samples, language, most, found, cancellationToken).ConfigureAwait(false);
 
             // A Vulkan loader without a working driver only shows here: whisper.cpp then uses the processor.
             GpuFound = _sawGpu;
-            return words;
         }
         finally
         {
@@ -135,13 +167,12 @@ public sealed class SpeechEngine : IDisposable
         }
     }
 
-    private async Task<IReadOnlyList<HeardWord>> RecognizeAsync(ReadOnlyMemory<float> samples, string language, CancellationToken cancellationToken)
+    private async Task RecognizeAsync(ReadOnlyMemory<float> samples, string language, int most, Action<SegmentData> found, CancellationToken cancellationToken)
     {
         _words ??= WhisperFactory.FromPath(
             _modelPath ?? throw new InvalidOperationException("No speech model."),
             new WhisperFactoryOptions { UseGpu = _useGpu, UseDtwTimeStamps = true, HeadsPreset = _heads });
 
-        var words = new List<HeardWord>();
         var processor = _words.CreateBuilder()
             .WithLanguage(WhisperFactory.GetSupportedLanguages().Contains(language) ? language : "auto")
             .WithThreads(_threads)
@@ -151,18 +182,16 @@ public sealed class SpeechEngine : IDisposable
             // clip there when the first sentence it hears seems to be that short. As a single segment it always times the
             // whole clip. The limit on words makes sure that a clip on which it keeps repeating itself ends the same way.
             .WithSingleSegment()
-            .WithMaxTokensPerSegment(200)
+            .WithMaxTokensPerSegment(most)
             .WithTemperatureInc(0) // no second tries: another place in the audio is a better use of the time
             .Build();
         await using (processor.ConfigureAwait(false))
         {
             await foreach (var segment in processor.ProcessAsync(samples, cancellationToken).ConfigureAwait(false))
             {
-                AddWords(segment, words);
+                found(segment);
             }
         }
-
-        return words;
     }
 
     public void Dispose()
@@ -189,16 +218,19 @@ public sealed class SpeechEngine : IDisposable
         }
     }
 
+    private static List<WhisperToken> Tokens(SegmentData segment)
+        => segment.Tokens.Where(t => t.Text is { Length: > 0 } text && !text.StartsWith("[_", StringComparison.Ordinal) && !text.StartsWith("<|", StringComparison.Ordinal)).ToList();
+
+    /// <summary>Whisper reports words slightly after they start: 0.15 s, measured on films with well-timed subtitles.</summary>
+    private static double Time(WhisperToken t) => ((t.DtwTimestamp >= 0 ? t.DtwTimestamp : t.Start) / 100.0) - 0.15;
+
     private static void AddWords(SegmentData segment, List<HeardWord> words)
     {
-        var tokens = segment.Tokens.Where(t => t.Text is { Length: > 0 } text && !text.StartsWith("[_", StringComparison.Ordinal) && !text.StartsWith("<|", StringComparison.Ordinal)).ToList();
+        var tokens = Tokens(segment);
         if (tokens.Count == 0)
         {
             return;
         }
-
-        // Whisper reports words slightly after they start: 0.15 s, measured on films with well-timed subtitles.
-        static double Time(WhisperToken t) => ((t.DtwTimestamp >= 0 ? t.DtwTimestamp : t.Start) / 100.0) - 0.15;
 
         if (segment.Text.Any(TextMatcher.WithoutSpaces))
         {

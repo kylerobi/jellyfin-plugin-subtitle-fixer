@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using Jellyfin.Plugin.SubtitleTimingFix.Listening;
 using Jellyfin.Plugin.SubtitleTimingFix.Services;
 using Jellyfin.Plugin.SubtitleTimingFix.Timing;
 using MediaBrowser.Controller.Entities;
@@ -11,7 +12,7 @@ namespace Jellyfin.Plugin.SubtitleTimingFix.Api;
 [ApiController]
 [Authorize]
 [Route("SubtitleTimingFix")]
-public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, AudioReader audio, ModelStore models, GpuChoice gpu, BulkSync sync) : ControllerBase
+public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, AudioReader audio, ModelStore models, GpuChoice gpu, BulkSync sync, Listener listener) : ControllerBase
 {
     private const string Admin = "RequiresElevation";
 
@@ -25,6 +26,9 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
 
     /// <summary>What to sync: a series or season, or everything when All is set.</summary>
     public sealed record SyncBody(Guid? ItemId, bool All, bool Embedded, bool Again, bool Wait = true);
+
+    /// <summary>What a player is showing. ItemId is empty for a channel.</summary>
+    public sealed record ListenBody(Guid? ItemId, string? SourceId, int? AudioIndex, string? PlaySession, [Range(0, 1e6)] double At);
 
     /// <summary>Gets the signed-in user, or null for an API key.</summary>
     private Guid? UserId => Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out var id) && id != Guid.Empty ? id : null;
@@ -106,6 +110,57 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
         return store.Undo(change) is { } problem ? Conflict(new { Message = problem }) : Ok(new { Message = "The original subtitles are back." });
     }
 
+    /// <summary>Where the player offers subtitles made from the sound.</summary>
+    [HttpGet("Listen")]
+    public ActionResult ListenOptions()
+    {
+        Response.Headers.CacheControl = "no-store";
+        var settings = Plugin.Instance?.Configuration;
+        return Ok(new { LiveTv = settings?.ListenLiveTv == true && SpeechEngine.Supported, Videos = settings?.ListenVideos == true && SpeechEngine.Supported });
+    }
+
+    /// <summary>Starts making subtitles from the sound of what this player shows.</summary>
+    [HttpPost("Listen")]
+    public ActionResult StartListening([FromBody] ListenBody body)
+    {
+        var settings = Plugin.Instance?.Configuration;
+        if (UserId is null || !SpeechEngine.Supported || (body.ItemId is null ? settings?.ListenLiveTv : settings?.ListenVideos) != true)
+        {
+            return StatusCode(403);
+        }
+
+        var video = body.ItemId is { } id ? Video(id) : null;
+        if (!double.IsFinite(body.At) || (body.ItemId is not null && video is null))
+        {
+            return NotFound();
+        }
+
+        return listener.Start(Owner, User.FindFirst("Jellyfin-DeviceId")?.Value, body.PlaySession, video, body.SourceId, body.AudioIndex, body.At) is { } started
+            ? Ok(Show(started, 0))
+            : NotFound();
+    }
+
+    /// <summary>The subtitles that were made since the last time.</summary>
+    [HttpGet("Listen/{id}")]
+    public ActionResult Heard([FromRoute] Guid id, [FromQuery, Range(0, int.MaxValue)] int after, [FromQuery, Range(0, 1e6)] double at, [FromQuery] bool paused)
+    {
+        Response.Headers.CacheControl = "no-store";
+        if (!double.IsFinite(at) || listener.Find(id, Owner) is not { } viewer)
+        {
+            return NotFound();
+        }
+
+        viewer.Tell(at, paused);
+        return Ok(Show(viewer, after));
+    }
+
+    [HttpPost("Listen/{id}/Stop")]
+    public ActionResult StopListening([FromRoute] Guid id)
+    {
+        listener.Find(id, Owner)?.Stop.Cancel();
+        return NoContent();
+    }
+
     /// <summary>Everything the settings page shows.</summary>
     [Authorize(Policy = Admin)]
     [HttpGet("Admin/Status")]
@@ -120,6 +175,7 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
             Model = new { model.Id, model.Megabytes, Ready = System.IO.File.Exists(ModelStore.PathOf(model)), models.Progress, models.Error },
             Speed = new { speed.Gpu, speed.Cpu, speed.GpuProblem, SpeechEngine.NoGpu },
             Together = queue.TogetherInfo(),
+            Listening = new { listener.Count, Load = Math.Round(listener.Load * 100) },
             Failures = store.Failures()
         });
     }
@@ -319,6 +375,19 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
     private Video? Video(Guid itemId) => UserId is null && !IsAdmin ? null : store.FindVideo(itemId, UserId);
 
     private Track? Track(Guid itemId, string id) => Video(itemId) is { } video ? store.FindTrack(video, id) : null;
+
+    /// <summary>Gets whose player this is.</summary>
+    private string Owner => $"{UserId}/{User.FindFirst("Jellyfin-DeviceId")?.Value}";
+
+    private static object Show(Viewer viewer, int after) => new
+    {
+        viewer.Id,
+        viewer.State,
+        viewer.Message,
+        viewer.Edge,
+        viewer.Behind,
+        Lines = viewer.After(after)
+    };
 
     private object Show(FixJob job) => new
     {

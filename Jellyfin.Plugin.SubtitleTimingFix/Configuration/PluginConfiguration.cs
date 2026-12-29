@@ -30,4 +30,13 @@ public class PluginConfiguration : BasePluginConfiguration
 
     /// <summary>Gets or sets a value indicating whether the option is in the item's menu even when the report window has it.</summary>
     public bool AlwaysInMenu { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether people can have subtitles made from the sound of Live TV.</summary>
+    public bool ListenLiveTv { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether people can have subtitles made from the sound of movies and shows while they watch.</summary>
+    public bool ListenVideos { get; set; }
+
+    /// <summary>Gets or sets how busy, in percent, the graphics card may be when someone asks for subtitles made from the sound.</summary>
+    public int ListenLimit { get; set; } = 85;
 }

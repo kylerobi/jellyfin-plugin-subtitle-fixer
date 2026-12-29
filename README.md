@@ -12,6 +12,8 @@ A Jellyfin plugin that moves subtitles that are too early or too late to the rig
 - **Leaves the file alone when it isn't sure.** The video is then listed in the settings, where an administrator can match a line by hand.
 - **Undo.** Originals are kept for 30 days, or as long as you choose. The person who asked for a fix, and administrators, can undo it.
 
+- **Subtitles made from the sound.** For Live TV, movies and shows without subtitles, the plugin can write along with what is said while someone watches. Off until you turn it on.
+
 ## What it can't do
 
 - Picture subtitles (Blu-ray PGS, DVD VobSub) have no text times to change.
@@ -41,6 +43,17 @@ Jellyfin must be allowed to write in the folder where the subtitles are.
 Choose the subtitles in the video player, open the subtitle menu again and press **Sync these subtitles**. The video keeps playing, and the moved subtitles appear by themselves, with **Undo** next to the result. For subtitles inside the video, and ones burned into the picture, the video reloads for a moment at the same place.
 
 After a fix from anywhere else, start the video again; a player that is already open keeps the old times.
+
+## Subtitles made from the sound
+
+Turn this on under **Settings → Subtitles made from the sound**, separately for Live TV and for movies and shows. People then find **Make subtitles from the sound** in the video player's subtitle menu, also when a video has no subtitles.
+
+- **They have mistakes.** Names and unclear speech often go wrong. For movies and shows, people first see a warning that these subtitles can be less accurate and can slow down their stream, and that other subtitles are the better choice.
+- **Live TV plays about 12 seconds behind the broadcast** with them on, so the words are there in time.
+- **When the server is too busy**, people are told that these subtitles aren't available at this time. That happens when the graphics card is busier than the limit you set (85%), when one more viewer would be too much for it, or when it can't keep up later on. NVIDIA and AMD cards tell how busy they are. For Intel cards, only what Jellyfin itself does with the card can be read; other programs show in how fast the card is.
+- They use the speech model and the graphics card or processor from the settings. A better model makes fewer mistakes and needs more of the server.
+- They aren't saved, and they are in the language that is spoken.
+- They only show in Jellyfin's web client and in apps built on it.
 
 ## Sync a season, a show or everything
 

@@ -515,6 +515,17 @@ public sealed class FixQueue(
         }
     }
 
+    /// <summary>An engine for subtitles made while someone watches.</summary>
+    /// <param name="model">The speech model's file.</param>
+    /// <param name="wantGpu">Use the graphics card if there is one that works.</param>
+    /// <param name="onGpu">Whether it does.</param>
+    internal SpeechEngine ListeningEngine(string model, bool wantGpu, out bool onGpu)
+    {
+        FirstEngine().Dispose();
+        onGpu = wantGpu && SpeechEngine.GpuFound;
+        return Engine(model, onGpu);
+    }
+
     private SpeechEngine Engine(string? model, bool useGpu, bool share = false)
         => new(VoiceModel(), model, ModelStore.Chosen.Heads, Threads(share), useGpu, LibraryFolder);
 
@@ -558,7 +569,7 @@ public sealed class FixQueue(
     }
 
     /// <summary>Two-letter code that the speech model knows, or null when the language is unknown.</summary>
-    private string? Code(string? language)
+    internal string? Code(string? language)
     {
         if (string.IsNullOrWhiteSpace(language) || language.ToLowerInvariant() is "und" or "mis" or "mul" or "zxx" or "unk")
         {

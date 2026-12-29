@@ -200,6 +200,21 @@
                     <label class="emby-checkbox-label"><input is="emby-checkbox" id="AlwaysInMenu" type="checkbox"><span>Always show the option in the ⋮ menu too</span></label>
                     <div class="fieldDescription checkboxFieldDescription">When off, a page with Jellyfin Enhanced's report button only has it there.</div>
                 </div>
+                <h2 class="sectionTitle">Subtitles made from the sound</h2>
+                <p class="fieldDescription" style="margin-top:0">For when there are no subtitles: the plugin listens along and writes what is said, while someone watches. They have more mistakes than normal subtitles. People turn them on in the video player's subtitle menu, in Jellyfin's web client and apps built on it. They use the speech model and the graphics card or processor chosen above. The <b>Whichever is faster</b> choice uses the graphics card if there is one.</p>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label"><input is="emby-checkbox" id="ListenLiveTv" type="checkbox"><span>Offer them for Live TV</span></label>
+                    <div class="fieldDescription checkboxFieldDescription">The channel then plays about 12 seconds behind the broadcast, so the subtitles are there in time.</div>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label"><input is="emby-checkbox" id="ListenVideos" type="checkbox"><span>Offer them for movies and shows</span></label>
+                    <div class="fieldDescription checkboxFieldDescription">People first see a warning that these subtitles can be less accurate and can slow down their stream, and that other subtitles are the better choice.</div>
+                </div>
+                <div class="inputContainer">
+                    <label class="inputLabel" for="ListenLimit">Not available when the graphics card is this busy (percent)</label>
+                    <input is="emby-input" id="ListenLimit" type="number" min="10" max="100" step="5">
+                    <div class="fieldDescription">People are then told that these subtitles aren't available at this time. The same happens when the server turns out to be too slow for one more, or can't keep up later on. With an Intel graphics card only Jellyfin's own use can be measured beforehand; other programs show in how fast it is. <span id="ListenState"></span></div>
+                </div>
                 <h2 class="sectionTitle">Checking many at once</h2>
                 <div class="checkboxContainer checkboxContainer-withDescription">
                     <label class="emby-checkbox-label"><input is="emby-checkbox" id="CheckNew" type="checkbox"><span>Check new movies and episodes by themselves</span></label>
@@ -319,6 +334,7 @@
                         : p.NoGpu && $('Processor').value !== 'cpu' ? 'No graphics card that can do this was found, so the processor does it.'
                         : 'Both are timed after the first fix. Without a usable graphics card, the processor does it.';
                     $('RetryGpu').hidden = !p.GpuProblem;
+                    $('ListenState').textContent = s.Listening.Count ? 'Now: ' + plural(s.Listening.Count, 'player') + ', ' + s.Listening.Load + '% of what the server can do.' : '';
                     var t = s.Together;
                     $('TogetherState').textContent = 'Automatic checks ' + t.Automatic + ' here: Jellyfin has ' + plural(t.Processors, 'processor thread')
                         + (t.FreeMegabytes ? ' and ' + (t.FreeMegabytes / 1024).toFixed(1) + ' GB of memory available' : '')
@@ -882,6 +898,9 @@
                     $('KeepDays').value = keepDays = c.KeepDays;
                     $('AdminsOnly').checked = c.AdminsOnly;
                     $('AlwaysInMenu').checked = c.AlwaysInMenu;
+                    $('ListenLiveTv').checked = c.ListenLiveTv;
+                    $('ListenVideos').checked = c.ListenVideos;
+                    $('ListenLimit').value = c.ListenLimit;
                 }), loadStatus(), loadSync()]).then(Dashboard.hideLoadingMsg, Dashboard.hideLoadingMsg);
             });
             page.addEventListener('pagehide', function () { clearTimeout(timer); clearTimeout(syncTimer); opening++; close(); });
@@ -901,6 +920,9 @@
                     c.CheckNew = $('CheckNew').checked;
                     c.Languages = languages;
                     c.AlwaysInMenu = $('AlwaysInMenu').checked;
+                    c.ListenLiveTv = $('ListenLiveTv').checked;
+                    c.ListenVideos = $('ListenVideos').checked;
+                    c.ListenLimit = Math.min(100, Math.max(10, parseInt($('ListenLimit').value, 10) || 85));
                     return ApiClient.updatePluginConfiguration(ID, c);
                 }).then(function (r) { Dashboard.processPluginConfigurationUpdateResult(r); showOnly(); return loadStatus(); });
                 return false;

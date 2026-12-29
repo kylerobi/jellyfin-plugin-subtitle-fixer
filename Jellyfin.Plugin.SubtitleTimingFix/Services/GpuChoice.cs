@@ -62,6 +62,9 @@ public sealed class GpuChoice
         };
     }
 
+    /// <summary>Whether subtitles made while someone watches use the graphics card. Its start-up time doesn't matter there.</summary>
+    public bool MayUseGpu() => Plugin.Instance?.Configuration.Processor != "cpu" && Read().GpuProblem is null;
+
     /// <summary>Whether both haven't been timed yet.</summary>
     public bool ShouldCompare() => Plugin.Instance?.Configuration.Processor is not ("cpu" or "gpu") && Read() is { GpuProblem: null } speed && (speed.Gpu is null || speed.Cpu is null);
 

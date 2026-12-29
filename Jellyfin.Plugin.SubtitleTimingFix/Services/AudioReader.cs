@@ -36,6 +36,99 @@ public sealed class AudioReader(IMediaEncoder encoder, ILogger<AudioReader> logg
             TimeSpan.FromMinutes(20), // they are spread over the whole file
             cancellationToken);
 
+    /// <summary>
+    /// The sound of one piece of a stream that Jellyfin is sending. The times are the stream's own, of the first picture and of
+    /// the first sound; null when there's none.
+    /// </summary>
+    /// <param name="files">The piece, with the header file before it if it has one.</param>
+    /// <param name="cancellationToken">Stops reading.</param>
+    public async Task<(float[] Samples, double? Picture, double? Sound)> SegmentAsync(string[] files, CancellationToken cancellationToken)
+    {
+        var info = new ProcessStartInfo(encoder.EncoderPath) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        foreach (var argument in (string[])[
+            "-hide_banner", "-loglevel", "quiet", "-copyts", "-i", "pipe:0",
+            "-map", "0:a:0?", "-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
+            // The first packet of each, as text with its time.
+            "-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-frames:v", "1", "-frames:a", "1", "-f", "framecrc", "pipe:2"])
+        {
+            info.ArgumentList.Add(argument);
+        }
+
+        using var process = Process.Start(info) ?? throw new InvalidOperationException("ffmpeg didn't start.");
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(TimeSpan.FromSeconds(20));
+        try
+        {
+            using var sound = new MemoryStream();
+            var output = process.StandardOutput.BaseStream.CopyToAsync(sound, limit.Token);
+            var times = process.StandardError.ReadToEndAsync(limit.Token);
+            try
+            {
+                foreach (var file in files)
+                {
+                    using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    await stream.CopyToAsync(process.StandardInput.BaseStream, limit.Token).ConfigureAwait(false);
+                }
+
+                process.StandardInput.Close();
+            }
+            catch (IOException) when (files.All(File.Exists))
+            {
+                // ffmpeg had enough before the end.
+            }
+
+            await output.ConfigureAwait(false);
+            var (picture, first) = FirstTimes(await times.ConfigureAwait(false));
+            var bytes = sound.GetBuffer().AsSpan(0, (int)(sound.Length / 4 * 4));
+            return (MemoryMarshal.Cast<byte, float>(bytes).ToArray(), picture, first);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new IOException("A piece of the stream took too long to read.");
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(true);
+            }
+        }
+    }
+
+    /// <summary>Reads ffmpeg's framecrc format: a header with the time unit and kind of every stream, then a line for each packet.</summary>
+    internal static (double? Picture, double? Sound) FirstTimes(string text)
+    {
+        var units = new Dictionary<string, double>();
+        var kinds = new Dictionary<string, string>();
+        double? picture = null, sound = null;
+        foreach (var line in text.Split('\n'))
+        {
+            var parts = line.Split([' ', ',', ':', '/'], StringSplitOptions.RemoveEmptyEntries);
+            if (line.StartsWith("#tb ", StringComparison.Ordinal) && parts.Length >= 4
+                && double.TryParse(parts[2], CultureInfo.InvariantCulture, out var top) && double.TryParse(parts[3], CultureInfo.InvariantCulture, out var bottom) && bottom > 0)
+            {
+                units[parts[1]] = top / bottom;
+            }
+            else if (line.StartsWith("#media_type ", StringComparison.Ordinal) && parts.Length >= 3)
+            {
+                kinds[parts[1]] = parts[2].Trim();
+            }
+            else if (parts.Length >= 5 && units.TryGetValue(parts[0], out var unit) && double.TryParse(parts[2], CultureInfo.InvariantCulture, out var time))
+            {
+                if (kinds.GetValueOrDefault(parts[0]) == "video")
+                {
+                    picture ??= time * unit;
+                }
+                else
+                {
+                    sound ??= time * unit;
+                }
+            }
+        }
+
+        return (picture, sound);
+    }
+
     private Task<byte[]> RunAsync(string path, int streamIndex, double start, double length, string[] output, CancellationToken cancellationToken)
         => RunAsync(
             path,

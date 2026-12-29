@@ -1,3 +1,4 @@
+using Jellyfin.Plugin.SubtitleTimingFix.Listening;
 using Jellyfin.Plugin.SubtitleTimingFix.Services;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Plugins;
@@ -17,6 +18,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<FixQueue>();
         serviceCollection.AddSingleton<BulkSync>();
         serviceCollection.AddHostedService(services => services.GetRequiredService<BulkSync>());
+        serviceCollection.AddSingleton<Listener>();
         serviceCollection.AddSingleton<WebHook>();
 
         // Runs in front of Jellyfin's own request pipeline, so it sees /web/index.html before the static file handler.
