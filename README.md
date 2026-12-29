@@ -50,10 +50,19 @@ In **Sync now**, search for a show and press **Sync all episodes**, or **Seasons
 
 - Several subtitles are checked at the same time if the server can handle it (see **Subtitles checked at the same time** below). The tab shows how far it is and whether the graphics card or the processor recognizes the words, and **Stop** ends it. **Resume** carries on with a stopped sync later, from the same place. After a restart of Jellyfin it carries on where it was.
 - It waits while someone is watching (you can turn that off), and fixes that people ask for are done in between.
-- Nobody looks at each result, so it's more careful than a single fix: subtitles that are less than a second off are left alone, and so are ones you matched by hand and forced subtitles.
+- Nobody looks at each result, so it's more careful than a single fix: subtitles that are less than a second off are left alone, and so are ones you matched by hand.
 - Subtitles inside the videos are skipped unless you tick the option. They're nearly always right, and getting them out means reading each whole video.
 - The next sync only checks subtitles that are new or changed, unless you tick **Check ones again that were checked before**.
 - **History** lists everything that was moved. **Undo all** puts back the originals of a whole sync, as far as they're still kept: the newest 2,000 fixes, for 30 days unless you change it.
+
+### Forced subtitles
+
+Forced subtitles only have the few lines spoken in another language. That's usually too little to match by listening, so the plugin looks for the same lines in the video's **full subtitles in the same language**. It matches those to the audio and puts the forced lines at the same places.
+
+- The full subtitles can be a file next to the video or a track inside it. A sync only uses the ones inside when you tick the option for subtitles inside the videos.
+- They don't need the right times themselves, and the wording may differ a little.
+- Without full subtitles it still tries by listening. That works when the lines are in the language that is spoken and close together; otherwise the file is left alone. Once there are full subtitles, the next sync tries again.
+- Forced subtitles that a sync can't match aren't listed under **Couldn't be matched**. You can still match them by hand from **Sync now** by searching for the video.
 
 ### New movies and episodes
 

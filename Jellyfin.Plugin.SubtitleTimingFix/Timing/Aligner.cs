@@ -87,6 +87,8 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
     /// <summary>The speech pattern needs at least this many lines to go by.</summary>
     private const int MinLines = 20;
 
+    private const string Unmatched = "The plugin couldn't match these subtitles to what is said in this video.";
+
     private double _heard;
 
     public async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, CancellationToken cancellationToken)
@@ -348,6 +350,11 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
         var length = request.Duration > 0 ? request.Duration : last + 60;
         const double Part = 240;
 
+        if (cues.Count < MinLines)
+        {
+            throw new NoMatchException(Unmatched); // never clear, see IsClear, so listening is no use
+        }
+
         // Few parts first, spread over the video; more each time it isn't clear.
         var parts = new List<Listened>();
         var tried = new List<double>();
@@ -388,7 +395,7 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
             }
         }
 
-        throw new NoMatchException("The plugin couldn't match these subtitles to what is said in this video.");
+        throw new NoMatchException(Unmatched);
     }
 
     // Subtitles of other films reached a score of 5.3 and a lead of 2.1 at most (92 tries).
