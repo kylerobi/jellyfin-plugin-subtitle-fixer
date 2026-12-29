@@ -1,5 +1,4 @@
 using System.ComponentModel.DataAnnotations;
-using Jellyfin.Plugin.SubtitleTimingFix.Listening;
 using Jellyfin.Plugin.SubtitleTimingFix.Services;
 using Jellyfin.Plugin.SubtitleTimingFix.Timing;
 using MediaBrowser.Controller.Entities;
@@ -12,7 +11,7 @@ namespace Jellyfin.Plugin.SubtitleTimingFix.Api;
 [ApiController]
 [Authorize]
 [Route("SubtitleTimingFix")]
-public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, AudioReader audio, ModelStore models, GpuChoice gpu, BulkSync sync, Listener listener) : ControllerBase
+public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, AudioReader audio, ModelStore models, GpuChoice gpu, BulkSync sync) : ControllerBase
 {
     private const string Admin = "RequiresElevation";
 
@@ -26,9 +25,6 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
 
     /// <summary>What to sync: a series or season, or everything when All is set.</summary>
     public sealed record SyncBody(Guid? ItemId, bool All, bool Embedded, bool Again, bool Wait = true);
-
-    /// <summary>What a player is showing. ItemId is empty for a channel.</summary>
-    public sealed record ListenBody(Guid? ItemId, string? SourceId, int? AudioIndex, string? PlaySession, [Range(0, 1e6)] double At);
 
     /// <summary>Gets the signed-in user, or null for an API key.</summary>
     private Guid? UserId => Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out var id) && id != Guid.Empty ? id : null;
@@ -68,6 +64,7 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
                 t.Stream.Language,
                 t.Stream.Index,
                 SourceId = t.Source.Id,
+                CanDelete = IsAdmin && t.Stream.IsExternal,
                 Key = IsAdmin ? t.Key : null // has the file's path in it
             })
         });
@@ -110,57 +107,6 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
         return store.Undo(change) is { } problem ? Conflict(new { Message = problem }) : Ok(new { Message = "The original subtitles are back." });
     }
 
-    /// <summary>Where the player offers subtitles made from the sound.</summary>
-    [HttpGet("Listen")]
-    public ActionResult ListenOptions()
-    {
-        Response.Headers.CacheControl = "no-store";
-        var settings = Plugin.Instance?.Configuration;
-        return Ok(new { LiveTv = settings?.ListenLiveTv == true && SpeechEngine.Supported, Videos = settings?.ListenVideos == true && SpeechEngine.Supported });
-    }
-
-    /// <summary>Starts making subtitles from the sound of what this player shows.</summary>
-    [HttpPost("Listen")]
-    public ActionResult StartListening([FromBody] ListenBody body)
-    {
-        var settings = Plugin.Instance?.Configuration;
-        if (UserId is null || !SpeechEngine.Supported || (body.ItemId is null ? settings?.ListenLiveTv : settings?.ListenVideos) != true)
-        {
-            return StatusCode(403);
-        }
-
-        var video = body.ItemId is { } id ? Video(id) : null;
-        if (!double.IsFinite(body.At) || (body.ItemId is not null && video is null))
-        {
-            return NotFound();
-        }
-
-        return listener.Start(Owner, User.FindFirst("Jellyfin-DeviceId")?.Value, body.PlaySession, video, body.SourceId, body.AudioIndex, body.At) is { } started
-            ? Ok(Show(started, 0))
-            : NotFound();
-    }
-
-    /// <summary>The subtitles that were made since the last time.</summary>
-    [HttpGet("Listen/{id}")]
-    public ActionResult Heard([FromRoute] Guid id, [FromQuery, Range(0, int.MaxValue)] int after, [FromQuery, Range(0, 1e6)] double at, [FromQuery] bool paused)
-    {
-        Response.Headers.CacheControl = "no-store";
-        if (!double.IsFinite(at) || listener.Find(id, Owner) is not { } viewer)
-        {
-            return NotFound();
-        }
-
-        viewer.Tell(at, paused);
-        return Ok(Show(viewer, after));
-    }
-
-    [HttpPost("Listen/{id}/Stop")]
-    public ActionResult StopListening([FromRoute] Guid id)
-    {
-        listener.Find(id, Owner)?.Stop.Cancel();
-        return NoContent();
-    }
-
     /// <summary>Everything the settings page shows.</summary>
     [Authorize(Policy = Admin)]
     [HttpGet("Admin/Status")]
@@ -173,10 +119,9 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
         return Ok(new
         {
             SpeechEngine.Supported,
-            Model = new { model.Id, model.Megabytes, Ready = System.IO.File.Exists(ModelStore.PathOf(model)), models.Progress, models.Error },
+            Model = new { model.Id, model.Megabytes, Ready = ModelStore.Find(model) is not null, models.Progress, models.Error },
             Speed = new { speed.Gpu, speed.Cpu, speed.GpuProblem, SpeechEngine.NoGpu },
             Together = queue.TogetherInfo(),
-            Listening = new { listener.Count, Load = Math.Round(listener.Load * 100) },
             Failures = store.Failures(),
             Looking = !looking.IsCompleted,
             Retry = queue.Retry is { } r ? new { r.Total, r.Done, r.Fixed, r.Running, r.Stopped } : null
@@ -231,7 +176,7 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
             KeepDays = Plugin.Instance?.Configuration.KeepDays ?? 0,
             Megabytes = Math.Round(store.OriginalsSize() / 1e6, 1),
             Syncs = all.Where(c => c.SyncId is not null).GroupBy(c => c.SyncId).Take(20).Select(g => new { Id = g.Key, Name = g.First().SyncName, Count = g.Count(), g.First().When }),
-            Changes = found.Skip(start).Take(100).Select(c => new { c.Id, c.ItemId, c.Path, c.Title, c.TrackName, c.ByHand, New = c.SyncName is not null && c.SyncId is null, c.When, Message = FixQueue.DescribeMove(c) })
+            Changes = found.Skip(start).Take(100).Select(c => new { c.Id, c.ItemId, c.Path, c.Title, c.TrackName, c.ByHand, New = c.SyncName is not null && c.SyncId is null, c.When, c.Deleted, Message = FixQueue.DescribeMove(c) })
         });
     }
 
@@ -370,6 +315,91 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
         }
     }
 
+    /// <summary>A small piece of the video, to compare with the subtitles.</summary>
+    [Authorize(Policy = Admin)]
+    [HttpGet("Items/{itemId}/Clip")]
+    public async Task<ActionResult> Clip(
+        [FromRoute] Guid itemId, [FromQuery, Required] string id, [FromQuery, Range(0, 360000)] double start, [FromQuery, Range(1, 60)] double length, CancellationToken cancellationToken)
+    {
+        if (Track(itemId, id) is not { } track || track.Source.MediaStreams.FirstOrDefault(s => s.Type == MediaStreamType.Video && !s.IsExternal) is not { } picture)
+        {
+            return NotFound();
+        }
+
+        try
+        {
+            Response.Headers.CacheControl = "no-store";
+            int? voice = queue.PickAudio(track) is { } sound ? track.IndexInFile(sound) : null;
+            return File(await audio.ClipAsync(track.Source.Path, track.IndexInFile(picture), voice, start, length, cancellationToken).ConfigureAwait(false), "video/mp4");
+        }
+        catch (IOException ex)
+        {
+            return UnprocessableEntity(new { ex.Message });
+        }
+    }
+
+    /// <summary>What the plugin hears in a piece of the video.</summary>
+    [Authorize(Policy = Admin)]
+    [HttpGet("Items/{itemId}/Heard")]
+    public async Task<ActionResult> Heard([FromRoute] Guid itemId, [FromQuery, Required] string id, [FromQuery, Range(0, 360000)] double start, CancellationToken cancellationToken)
+    {
+        if (Track(itemId, id) is not { } track)
+        {
+            return NotFound();
+        }
+
+        try
+        {
+            Response.Headers.CacheControl = "no-store";
+            return Ok(new { Text = await queue.HeardAsync(track, start, 30, cancellationToken).ConfigureAwait(false) });
+        }
+        catch (IOException ex)
+        {
+            return UnprocessableEntity(new { ex.Message });
+        }
+    }
+
+    /// <summary>Deletes a subtitle file next to a video. It can be undone from the history.</summary>
+    [Authorize(Policy = Admin)]
+    [HttpPost("Items/{itemId}/Delete")]
+    public ActionResult Delete([FromRoute] Guid itemId, [FromBody] TrackBody body)
+    {
+        if (Track(itemId, body.Id) is not { } track)
+        {
+            return NotFound();
+        }
+
+        return store.Delete(track, UserId ?? Guid.Empty) is { } problem ? Conflict(new { Message = problem }) : NoContent();
+    }
+
+    /// <summary>Deletes all subtitle files in the list that belong to another video.</summary>
+    [Authorize(Policy = Admin)]
+    [HttpPost("Admin/Failures/DeleteWrong")]
+    public ActionResult DeleteWrong()
+    {
+        var (deleted, left) = (0, 0);
+        string? problem = null;
+        foreach (var failure in store.Failures().Where(f => f.Wrong))
+        {
+            if (store.FindVideo(failure.ItemId, null) is not { } video || store.Tracks(video).FirstOrDefault(t => t.Key == failure.Key) is not { } track)
+            {
+                continue; // gone already
+            }
+
+            if (store.Delete(track, UserId ?? Guid.Empty) is { } why)
+            {
+                left++;
+                problem = why;
+            }
+            else
+            {
+                deleted++;
+            }
+        }
+
+        return Ok(new { Message = $"{deleted} subtitle {(deleted == 1 ? "file was" : "files were")} deleted. You can undo that in the History tab." + (left == 0 ? string.Empty : $" {left} couldn't be deleted: {problem}") });
+    }
+
     /// <summary>Moves a track the way the administrator worked out by hand.</summary>
     [Authorize(Policy = Admin)]
     [HttpPost("Items/{itemId}/Move")]
@@ -400,19 +430,6 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
     private Video? Video(Guid itemId) => UserId is null && !IsAdmin ? null : store.FindVideo(itemId, UserId);
 
     private Track? Track(Guid itemId, string id) => Video(itemId) is { } video ? store.FindTrack(video, id) : null;
-
-    /// <summary>Gets whose player this is.</summary>
-    private string Owner => $"{UserId}/{User.FindFirst("Jellyfin-DeviceId")?.Value}";
-
-    private static object Show(Viewer viewer, int after) => new
-    {
-        viewer.Id,
-        viewer.State,
-        viewer.Message,
-        viewer.Edge,
-        viewer.Behind,
-        Lines = viewer.After(after)
-    };
 
     private object Show(FixJob job) => new
     {

@@ -42,6 +42,13 @@
                 #SubtitleTimingFixPage .stf-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5em; margin: .6em 0; }
                 #SubtitleTimingFixPage .stf-bar button { margin: 0; }
                 #SubtitleTimingFixPage .stf-bar input { width: 7em; }
+                #SubtitleTimingFixPage .stf-row > .stf-actions { display: flex; flex-wrap: wrap; gap: .5em; }
+                #SubtitleTimingFixPage #Look { margin-top: 1.4em; scroll-margin-top: 6em; }
+                #SubtitleTimingFixPage #Look h3 { margin-top: 0; overflow-wrap: anywhere; }
+                #SubtitleTimingFixPage #Film { display: block; width: 100%; max-height: 22em; margin: .6em 0; border-radius: var(--stf-round); background: #000; }
+                #SubtitleTimingFixPage .stf-compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16em, 100%), 1fr)); gap: 1em; margin: 1em 0; }
+                #SubtitleTimingFixPage .stf-compare > div { padding: .7em .9em; border-radius: var(--stf-round); background: rgba(0,0,0,.25); overflow-wrap: anywhere; }
+                #SubtitleTimingFixPage .stf-compare p { margin: .4em 0 0; line-height: 1.5; }
                 #SubtitleTimingFixPage [hidden] { display: none !important; }
             </style>
 
@@ -112,8 +119,41 @@
                     <button is="emby-button" type="button" id="TryAll" class="raised emby-button stf-main">Try all again</button>
                     <button is="emby-button" type="button" id="StopAll" class="raised emby-button" hidden>Stop</button>
                 </div>
+                <div id="AllWrong" class="stf-card stf-row" style="margin-bottom:.6em" hidden>
+                    <div style="flex:1 1 16em">
+                        <div id="AllWrongName"></div>
+                        <div class="stf-small">Moving these is no use. Preview one first if you want to be sure.</div>
+                    </div>
+                    <button is="emby-button" type="button" id="DeleteWrong" class="raised emby-button">Delete them</button>
+                </div>
                 <div id="Retried" class="stf-small" role="status" style="margin-bottom:.6em"></div>
                 <div id="Failures" class="stf-list"></div>
+
+            <div id="Look" class="stf-card" hidden>
+                <h3 id="LookTitle"></h3>
+                <div id="LookBody">
+                    <div class="stf-bar">
+                        <button is="emby-button" type="button" id="LookBack" class="raised emby-button">Half a minute back</button>
+                        <button is="emby-button" type="button" id="LookOn" class="raised emby-button">Half a minute on</button>
+                        <label for="LookFrom" class="stf-small">Watch from</label>
+                        <input id="LookFrom" class="stf-text" type="text" inputmode="numeric" autocomplete="off">
+                        <span id="LookState" class="stf-small" role="status"></span>
+                    </div>
+                    <video id="Film" controls playsinline></video>
+                    <div id="LookScreen" class="stf-screen" aria-live="off"></div>
+                    <div class="stf-compare">
+                        <div><b>What is said here</b><p id="LookSaid" role="status"></p></div>
+                        <div><b>What the subtitles have here</b><div id="LookLines"></div></div>
+                    </div>
+                    <p class="fieldDescription">The left side is what the plugin hears, so a few words can be wrong. If both sides are about something else everywhere, the subtitles are for another video. If they are the same but early or late, match them by hand.</p>
+                </div>
+                <p id="LookNote" role="status"></p>
+                <div class="stf-bar">
+                    <button is="emby-button" type="button" id="LookHand" class="raised emby-button">Match by hand</button>
+                    <button is="emby-button" type="button" id="LookDelete" class="raised emby-button">Delete these subtitles</button>
+                    <button is="emby-button" type="button" id="LookClose" class="raised emby-button">Close</button>
+                </div>
+            </div>
 
             <div id="Bench" class="stf-card" hidden>
                 <h3 id="BenchTitle"></h3>
@@ -208,21 +248,6 @@
                     <label class="emby-checkbox-label"><input is="emby-checkbox" id="AlwaysInMenu" type="checkbox"><span>Always show the option in the ⋮ menu too</span></label>
                     <div class="fieldDescription checkboxFieldDescription">When off, a page with Jellyfin Enhanced's report button only has it there.</div>
                 </div>
-                <h2 class="sectionTitle">Live Subtitles</h2>
-                <p class="fieldDescription" style="margin-top:0">For when there are no subtitles: the plugin listens along and writes what is said, while someone watches. They have more mistakes than normal subtitles. People turn them on in the video player's subtitle menu, in Jellyfin's web client and apps built on it. They use the speech model and the graphics card or processor chosen above. The <b>Whichever is faster</b> choice uses the graphics card if there is one.</p>
-                <div class="checkboxContainer checkboxContainer-withDescription">
-                    <label class="emby-checkbox-label"><input is="emby-checkbox" id="ListenLiveTv" type="checkbox"><span>Offer them for Live TV</span></label>
-                    <div class="fieldDescription checkboxFieldDescription">The channel then plays about 12 seconds behind the broadcast, so the subtitles are there in time.</div>
-                </div>
-                <div class="checkboxContainer checkboxContainer-withDescription">
-                    <label class="emby-checkbox-label"><input is="emby-checkbox" id="ListenVideos" type="checkbox"><span>Offer them for movies and shows</span></label>
-                    <div class="fieldDescription checkboxFieldDescription">People first see a warning that these subtitles can be less accurate and can slow down their stream, and that other subtitles are the better choice.</div>
-                </div>
-                <div class="inputContainer">
-                    <label class="inputLabel" for="ListenLimit">Not available when the graphics card is this busy (percent)</label>
-                    <input is="emby-input" id="ListenLimit" type="number" min="10" max="100" step="5">
-                    <div class="fieldDescription">People are then told that these subtitles aren't available at this time. The same happens when the server turns out to be too slow for one more, or can't keep up later on. With an Intel graphics card only Jellyfin's own use can be measured beforehand; other programs show in how fast it is. <span id="ListenState"></span></div>
-                </div>
                 <h2 class="sectionTitle">Checking many at once</h2>
                 <div class="checkboxContainer checkboxContainer-withDescription">
                     <label class="emby-checkbox-label"><input is="emby-checkbox" id="CheckNew" type="checkbox"><span>Check new movies and episodes by themselves</span></label>
@@ -300,7 +325,7 @@
                     t.tabIndex = on ? 0 : -1;
                     $(t.getAttribute('aria-controls')).hidden = !on;
                 });
-                if (tab.id !== 'TabSync') $('Clip').pause();
+                if (tab.id !== 'TabSync') { $('Clip').pause(); $('Film').pause(); }
                 if (tab.id === 'TabHistory') loadHistory(false);
                 tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
             }
@@ -343,7 +368,6 @@
                         : p.NoGpu && $('Processor').value !== 'cpu' ? 'No graphics card that can do this was found, so the processor does it.'
                         : 'Both are timed after the first fix. Without a usable graphics card, the processor does it.';
                     $('RetryGpu').hidden = !p.GpuProblem;
-                    $('ListenState').textContent = s.Listening.Count ? 'Now: ' + plural(s.Listening.Count, 'player') + ', ' + s.Listening.Load + '% of what the server can do.' : '';
                     var t = s.Together;
                     $('TogetherState').textContent = 'Automatic checks ' + t.Automatic + ' here: Jellyfin has ' + plural(t.Processors, 'processor thread')
                         + (t.FreeMegabytes ? ' and ' + (t.FreeMegabytes / 1024).toFixed(1) + ' GB of memory available' : '')
@@ -401,6 +425,10 @@
                 $('Waiting').hidden = !list.length;
                 if (!list.length) box.append(el('div', 'stf-card stf-small', 'Nothing. Subtitles the plugin couldn\'t match are listed here, so you can match a line by hand.'));
                 $('ClearFailures').hidden = list.length < 2;
+                var wrong = list.filter(function (f) { return f.Wrong; }).length;
+                $('AllWrong').hidden = !wrong;
+                $('AllWrongName').textContent = wrong === 1 ? '1 subtitle file is for another video' : wrong + ' subtitle files are for other videos';
+                $('DeleteWrong').textContent = wrong === 1 ? 'Delete it' : 'Delete all ' + wrong;
                 if (list.length > 100) box.append(el('div', 'stf-small', 'The newest 100 of ' + list.length + '.'));
                 list.slice(0, 100).forEach(function (f) {
                     var row = el('div', 'stf-card stf-row');
@@ -418,16 +446,50 @@
                         retries[f.Key].box = reason;
                         reason.textContent = retries[f.Key].text;
                     }
-                    row.append(text);
-                    if (supported) row.append(again);
-                    row.append(
-                        button('Match by hand', function () { openVideo(f.ItemId, f.Key.split('/').slice(2).join('/')); }, true),
-                        button('Remove', function () { call('POST', 'Admin/Failures/Remove', { Key: f.Key }, null).then(loadStatus); }));
+                    var file = f.Key.split('/').slice(2).join('/');
+                    var actions = el('div', 'stf-actions');
+                    actions.append(button('Preview', function () { openLook(f.ItemId, file); }, true));
+                    if (supported) actions.append(again);
+                    if (!f.Wrong) actions.append(button('Match by hand', function () { openVideo(f.ItemId, file); }));
+                    if (!/^\d+$/.test(file)) actions.append(button('Delete file', function () { deleteFile(f.ItemId, file, f.Title + ' · ' + f.TrackName); }));
+                    actions.append(button('Take off list', function () { call('POST', 'Admin/Failures/Remove', { Key: f.Key }, null).then(loadStatus); }));
+                    row.append(text, actions);
                     box.append(row);
                 });
             }
 
             $('ClearFailures').addEventListener('click', function () { call('POST', 'Admin/Failures/Clear', null, null).then(loadStatus); });
+
+            // --- deleting ---
+
+            function findTrack(itemId, file) {
+                return call('GET', 'Items/' + itemId + '/Tracks').then(function (r) {
+                    return r.Tracks.find(function (t) { return t.Key.split('/').slice(2).join('/') === file; });
+                });
+            }
+            function deleteFile(itemId, file, name) {
+                Dashboard.confirm(name + '. The file next to the video is deleted.' + (keepDays ? ' You can undo that in the History tab for ' + plural(keepDays, 'day') + '.' : ' You can undo that in the History tab.'), 'Delete these subtitles?', function (yes) {
+                    if (!yes) return;
+                    findTrack(itemId, file).then(function (track) {
+                        return track ? call('POST', 'Items/' + itemId + '/Delete', { Id: track.Id }, null).then(function () { return name + ': deleted.'; }) : 'These subtitles aren\'t there any more.';
+                    }).catch(function (e) { return problem(e, 'These subtitles couldn\'t be deleted.'); }).then(function (m) {
+                        $('Retried').textContent = m;
+                        if (look && look.itemId === itemId && look.file === file) closeLook();
+                        return loadStatus();
+                    });
+                });
+            }
+            $('DeleteWrong').addEventListener('click', function () {
+                Dashboard.confirm('Every subtitle file in this list that is for another video is deleted. ' + (keepDays ? 'You can undo each in the History tab for ' + plural(keepDays, 'day') + '.' : 'You can undo each in the History tab.'), 'Delete the wrong subtitles?', function (yes) {
+                    if (!yes) return;
+                    Dashboard.showLoadingMsg();
+                    call('POST', 'Admin/Failures/DeleteWrong').then(function (r) { return r.Message; }, function (e) { return problem(e, 'This couldn\'t be done.'); }).then(function (m) {
+                        Dashboard.hideLoadingMsg();
+                        $('Retried').textContent = m;
+                        return loadStatus();
+                    });
+                });
+            });
 
             // --- history ---
 
@@ -484,7 +546,9 @@
                 var text = el('div');
                 text.append(el('div', '', c.Title + ' · ' + c.TrackName),
                     el('div', 'stf-small', c.Message + (c.ByHand ? ' Matched by hand.' : c.New ? ' Found by the check of new videos.' : '') + ' ' + new Date(c.When).toLocaleString()));
-                row.append(text, button('Match again by hand', function () { openVideo(c.ItemId, c.Path); }), button('Undo', function () { undo('Changes/' + c.Id + '/Undo'); }));
+                row.append(text);
+                if (!c.Deleted) row.append(button('Match again by hand', function () { openVideo(c.ItemId, c.Path); }));
+                row.append(button('Undo', function () { undo('Changes/' + c.Id + '/Undo'); }));
                 $('Changes').append(row);
             }
 
@@ -598,7 +662,7 @@
                         row.append(button('Episodes', function () { drill('Shows/' + i.SeriesId + '/Episodes', { seasonId: i.Id }); }));
                     } else {
                         if (supported) row.append(button('Sync', function () { showTracks(i.Id, row); }, true));
-                        row.append(button('Match by hand', function () { openVideo(i.Id, null); }));
+                        row.append(button('Preview', function () { openLook(i.Id, null); }), button('Match by hand', function () { openVideo(i.Id, null); }));
                     }
                     box.append(row);
                 });
@@ -641,6 +705,155 @@
                 call('POST', 'Items/' + itemId + '/Fix', { Id: track.Id }).then(follow).catch(function () { box.textContent = 'This couldn\'t be done. Try again.'; });
             }
 
+            // --- preview ---
+
+            var LOOK = 30;
+            var look = null; // { itemId, file, track, tracks, lines, duration, from }
+            var looking = 0;
+
+            // file as for openVideo.
+            function openLook(itemId, file) {
+                var mine = ++looking;
+                closeLook();
+                opening++;
+                close();
+                openTab($('TabSync'));
+                $('Look').hidden = false;
+                $('LookBody').hidden = true;
+                $('LookHand').hidden = $('LookDelete').hidden = true;
+                $('LookTitle').textContent = 'Preview';
+                $('LookNote').textContent = 'Loading the subtitles…';
+                $('Look').scrollIntoView({ block: 'start' });
+                call('GET', 'Items/' + itemId + '/Tracks').then(function (r) {
+                    if (mine !== looking) return null;
+                    var wanted = file === null ? r.Tracks[0] : r.Tracks.find(function (t) { return t.Key.split('/').slice(2).join('/') === file; });
+                    if (!wanted) {
+                        $('LookNote').textContent = r.Tracks.length ? 'These subtitles aren\'t there any more.' : 'This video has no subtitles that can be moved.';
+                        return null;
+                    }
+                    return lookAt(itemId, r.Tracks, wanted, mine, null);
+                }).catch(function () { if (mine === looking) $('LookNote').textContent = 'This video couldn\'t be opened. It may have been removed.'; });
+            }
+
+            function lookAt(itemId, tracks, track, mine, from) {
+                return call('GET', 'Items/' + itemId + '/Lines?' + new URLSearchParams({ id: track.Id })).then(function (r) {
+                    if (mine !== looking) return;
+                    var old = look;
+                    look = { itemId: itemId, file: track.Key.split('/').slice(2).join('/'), track: track, lines: r.Lines, duration: r.Duration, from: from };
+                    var title = $('LookTitle');
+                    title.textContent = r.Title + ' · ';
+                    if (tracks.length > 1) {
+                        var select = el('select', 'stf-text');
+                        select.style.width = 'auto';
+                        select.setAttribute('aria-label', 'Subtitles');
+                        tracks.forEach(function (t, n) {
+                            var o = el('option', '', t.Name);
+                            o.value = n;
+                            o.selected = t === track;
+                            select.append(o);
+                        });
+                        select.addEventListener('change', function () { lookAt(itemId, tracks, tracks[Number(select.value)], ++looking, look ? look.from : null); });
+                        title.append(select);
+                    } else {
+                        title.append(r.Name);
+                    }
+                    $('LookBody').hidden = $('LookHand').hidden = false;
+                    $('LookDelete').hidden = !track.CanDelete;
+                    $('LookNote').textContent = '';
+                    if (from !== null && old && old.itemId === itemId) { drawLook(); return; } // the same piece with other subtitles
+                    watch(busiest(r.Lines, r.Duration));
+                }, function (e) {
+                    return problem(e, 'These subtitles couldn\'t be read.').then(function (m) {
+                        if (mine === looking) { $('LookBody').hidden = true; $('LookNote').textContent = m; }
+                    });
+                });
+            }
+
+            // The half minute with the most lines, not right at the start or the end.
+            function busiest(lines, duration) {
+                var end = duration || lines[lines.length - 1].End;
+                var best = { from: Math.max(0, lines[0].Start - 5), count: 0 };
+                lines.forEach(function (l, n) {
+                    if (l.Start < end * 0.15 || l.Start > end * 0.85) return;
+                    var count = 0;
+                    while (n + count < lines.length && lines[n + count].Start < l.Start + LOOK) count++;
+                    if (count > best.count) best = { from: Math.max(0, l.Start - 1), count: count };
+                });
+                return best.from;
+            }
+
+            var watching = 0;
+            function fetchBlob(path, query) {
+                return fetch(ApiClient.getUrl('SubtitleTimingFix/Items/' + look.itemId + '/' + path, query), {
+                    headers: { Authorization: 'MediaBrowser Token="' + ApiClient.accessToken() + '"' }
+                }).then(function (r) {
+                    if (!r.ok) throw new Error();
+                    return r.blob();
+                });
+            }
+            function watch(from) {
+                var film = $('Film');
+                var mine = ++watching;
+                var end = look.duration || from + LOOK;
+                look.from = Math.floor(Math.max(0, Math.min(from, end - 5)));
+                $('LookFrom').value = clock(look.from);
+                releaseFilm();
+                drawLook();
+                $('LookState').textContent = 'Loading the video…';
+                $('LookSaid').textContent = 'Listening…';
+                var query = { id: look.track.Id, start: look.from, length: LOOK };
+                fetchBlob('Clip', query).then(function (blob) {
+                    if (mine !== watching || !look) return;
+                    film.src = URL.createObjectURL(blob);
+                    $('LookState').textContent = 'to ' + clock(look.from + LOOK);
+                }).catch(function () { if (mine === watching) $('LookState').textContent = 'The video couldn\'t be loaded.'; });
+                call('GET', 'Items/' + look.itemId + '/Heard?' + new URLSearchParams({ id: look.track.Id, start: look.from })).then(function (r) {
+                    if (mine !== watching) return;
+                    $('LookSaid').textContent = r.Text ? r.Text : r.Text === '' ? 'Nobody talks here.' : 'This needs the speech model, which hasn\'t been downloaded yet. You can do that under Settings.';
+                }, function () { if (mine === watching) $('LookSaid').textContent = 'The audio couldn\'t be read.'; });
+            }
+            function drawLook() {
+                var box = $('LookLines');
+                box.textContent = '';
+                look.lines.filter(function (l) { return l.End > look.from && l.Start < look.from + LOOK; }).forEach(function (l) { box.append(el('p', '', clock(l.Start) + '  ' + l.Text)); });
+                if (!box.children.length) box.append(el('p', '', 'No lines here.'));
+                lookCaption();
+            }
+            function lookCaption() {
+                if (!look) return;
+                var now = look.from + $('Film').currentTime;
+                var text = look.lines.filter(function (l) { return now >= l.Start && now < l.End; }).map(function (l) { return l.Text; }).join('\n');
+                if ($('LookScreen').textContent !== text) $('LookScreen').textContent = text;
+            }
+            function releaseFilm() {
+                var film = $('Film');
+                film.pause();
+                if (film.src) URL.revokeObjectURL(film.src);
+                film.removeAttribute('src');
+                film.load();
+            }
+            function closeLook() {
+                watching++;
+                releaseFilm();
+                look = null;
+                $('Look').hidden = true;
+            }
+            $('Film').addEventListener('timeupdate', lookCaption);
+            $('Film').addEventListener('play', function tick() {
+                lookCaption();
+                if (!$('Film').paused && page.isConnected) requestAnimationFrame(tick);
+            });
+            $('LookBack').addEventListener('click', function () { if (look) watch(look.from - LOOK); });
+            $('LookOn').addEventListener('click', function () { if (look) watch(look.from + LOOK); });
+            $('LookFrom').addEventListener('change', function () {
+                var s = seconds($('LookFrom').value);
+                if (!look) return;
+                if (s === null) $('LookFrom').value = clock(look.from); else watch(s);
+            });
+            $('LookHand').addEventListener('click', function () { if (look) openVideo(look.itemId, look.file); });
+            $('LookDelete').addEventListener('click', function () { if (look) deleteFile(look.itemId, look.file, $('LookTitle').firstChild.textContent + look.track.Name); });
+            $('LookClose').addEventListener('click', function () { looking++; closeLook(); });
+
             // --- matching by hand ---
 
             var work = null; // { itemId, track, tracks, lines, duration, from, marks, nudge }
@@ -650,6 +863,8 @@
             function openVideo(itemId, file) {
                 var mine = ++opening;
                 close();
+                looking++;
+                closeLook();
                 openTab($('TabSync'));
                 $('Bench').hidden = false;
                 $('BenchBody').hidden = true;
@@ -840,7 +1055,7 @@
                 });
             });
             $('Reset').addEventListener('click', function () { if (work) { work.marks = []; work.nudge = 0; show(); } });
-            $('Close').addEventListener('click', function () { opening++; close(); });
+            $('Close').addEventListener('click', function () { opening++; close(); looking++; closeLook(); });
             $('Save').addEventListener('click', function () {
                 var s = shift();
                 $('Save').disabled = true;
@@ -921,12 +1136,9 @@
                     $('KeepDays').value = keepDays = c.KeepDays;
                     $('AdminsOnly').checked = c.AdminsOnly;
                     $('AlwaysInMenu').checked = c.AlwaysInMenu;
-                    $('ListenLiveTv').checked = c.ListenLiveTv;
-                    $('ListenVideos').checked = c.ListenVideos;
-                    $('ListenLimit').value = c.ListenLimit;
                 }), loadStatus(), loadSync()]).then(Dashboard.hideLoadingMsg, Dashboard.hideLoadingMsg);
             });
-            page.addEventListener('pagehide', function () { clearTimeout(timer); clearTimeout(syncTimer); opening++; close(); });
+            page.addEventListener('pagehide', function () { clearTimeout(timer); clearTimeout(syncTimer); opening++; close(); looking++; closeLook(); });
 
             $('SubtitleTimingFixForm').addEventListener('submit', function (e) {
                 e.preventDefault();
@@ -943,9 +1155,6 @@
                     c.CheckNew = $('CheckNew').checked;
                     c.Languages = languages;
                     c.AlwaysInMenu = $('AlwaysInMenu').checked;
-                    c.ListenLiveTv = $('ListenLiveTv').checked;
-                    c.ListenVideos = $('ListenVideos').checked;
-                    c.ListenLimit = Math.min(100, Math.max(10, parseInt($('ListenLimit').value, 10) || 85));
                     return ApiClient.updatePluginConfiguration(ID, c);
                 }).then(function (r) { Dashboard.processPluginConfigurationUpdateResult(r); showOnly(); return loadStatus(); });
                 return false;

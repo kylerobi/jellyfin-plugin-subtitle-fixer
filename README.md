@@ -11,7 +11,6 @@ A Jellyfin plugin that moves subtitles that are too early or too late to the rig
 - **Differences that change along the video**, for example because a moment was cut or added, are followed: it listens at a few more places and moves every line by what fits there.
 - **Leaves the file alone when it isn't sure.** The video is then listed in the settings, where an administrator can match a line by hand.
 - **Undo.** Originals are kept for 30 days, or as long as you choose. The person who asked for a fix, and administrators, can undo it.
-- **Live Subtitles, made from the sound.** For Live TV, movies and shows without subtitles, the plugin can write along with what is said while someone watches. Off until you turn it on.
 
 ## What it can't do
 
@@ -43,17 +42,6 @@ Choose the subtitles in the video player, open the subtitle menu again and press
 
 After a fix from anywhere else, start the video again; a player that is already open keeps the old times.
 
-## Live Subtitles
-
-Live Subtitles are made from the sound while someone watches. Turn them on under **Settings → Live Subtitles**, separately for Live TV and for movies and shows. People then find **Live Subtitles** in the video player's subtitle menu, also when a video has no subtitles.
-
-- **They have mistakes.** Names and unclear speech often go wrong. For movies and shows, people first see a warning that these subtitles can be less accurate and can slow down their stream, and that other subtitles are the better choice.
-- **Live TV plays about 12 seconds behind the broadcast** with them on, so the words are there in time.
-- **When the server is too busy**, people are told that these subtitles aren't available at this time. That happens when the graphics card is busier than the limit you set (85%), when one more viewer would be too much for it, or when it can't keep up later on. NVIDIA and AMD cards tell how busy they are. For Intel cards, only what Jellyfin itself does with the card can be read; other programs show in how fast the card is.
-- They use the speech model and the graphics card or processor from the settings. A better model makes fewer mistakes and needs more of the server.
-- They aren't saved, and they are in the language that is spoken.
-- They only show in Jellyfin's web client and in apps built on it.
-
 ## Sync a season, a show or everything
 
 **Dashboard → Subtitle Timing Fix** has three tabs: **Sync now**, **Settings** and **History**.
@@ -70,6 +58,19 @@ In **Sync now**, search for a show and press **Sync all episodes**, or **Seasons
 ### In Jellyfin's tasks
 
 While a sync or **Try all again** runs, it's also shown under Jellyfin's running tasks, with its progress and a stop button. In **Dashboard → Scheduled Tasks** you can start **Sync subtitles** yourself or give it a schedule: it carries on with a stopped sync, or checks everything that is new or changed.
+
+### Subtitles for another video
+
+When the plugin hears clear speech in several places and none of it is in the subtitles, it says they're for another video. For an episode, it also looks through the subtitle files of the same season, and names the episode whose files have the right lines.
+
+- **Preview** plays half a minute of the video, with what is said next to what the subtitles have there.
+- **Delete file** deletes a subtitle file next to the video, and **Delete all** those for other videos. A copy is kept as long as fixes are, so **History** can put them back.
+
+A subtitle downloader such as Bazarr can download the same file again, unless you block it there.
+
+### Subtitles in another language than the audio
+
+When listening isn't clear enough, the plugin looks at the subtitles inside the video, which are nearly always on time. Lines in any language appear at about the same moments, so the file can follow those, also when they're pictures (Blu-ray, DVD).
 
 ### Forced subtitles
 
@@ -102,7 +103,7 @@ If the lines are right at the start but wrong near the end, mark a second line n
 
 | Setting | What it does |
 | --- | --- |
-| Speech model | How well words are recognized. It's downloaded from huggingface.co the first time (75, 142 or 466 MB) and checked against its published checksum. Until it's there, the plugin compares speech with lines, which needs no download. |
+| Speech model | How well words are recognized. It's downloaded from huggingface.co the first time (75, 142 or 466 MB) and checked against its published checksum. Until it's there, the plugin compares speech with lines, which needs no download. A model that [Live Subtitles](https://github.com/kylerobi/jellyfin-plugin-live-subtitles) already downloaded is used from there. |
 | Turn speech into text on | The graphics card, the processor, or whichever is faster on this server. |
 | Processor threads | Shared by the subtitles that a sync checks at the same time; a single fix that someone asks for gets all of them. 0 uses at most half of the processor, and at most 4 for each subtitle. |
 | Subtitles checked at the same time | **Automatic** looks at the processor threads and the available memory and picks 1 to 4. You can also choose 1 to 8. Only one uses the graphics card at a time; the others read audio and look for speech meanwhile. More helps most when reading the videos is slow, such as over a network. |

@@ -31,11 +31,11 @@ public static class SpeechTimer
     ];
 
     /// <summary>Finds the position where the subtitles fit the speech best.</summary>
-    public static SpeechFit Fit(IReadOnlyList<Listened> parts, IReadOnlyList<Cue> cues, double maxOffset)
+    public static SpeechFit Fit(IReadOnlyList<Listened> parts, IReadOnlyList<Cue> cues, double maxOffset, bool sameSpeed = false)
     {
         var spoken = cues.Where(c => c.Spoken).ToList();
         SpeechFit? best = null;
-        foreach (var scale in Scales)
+        foreach (var scale in sameSpeed ? [1] : Scales)
         {
             // Another speed has to be clearly better than none, because it's rare.
             var fit = Fit(parts, spoken, scale, maxOffset);

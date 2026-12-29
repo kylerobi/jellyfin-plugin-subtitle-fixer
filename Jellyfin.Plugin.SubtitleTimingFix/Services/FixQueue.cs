@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using Jellyfin.Plugin.SubtitleTimingFix.Timing;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Globalization;
 using Microsoft.Extensions.Hosting;
@@ -69,6 +70,9 @@ public sealed class RetryRun(int total) : IDisposable
 
     public void Dispose() => Stop.Dispose();
 }
+
+/// <summary>The subtitles belong to another video, so moving them is no use.</summary>
+public sealed class WrongVideoException(string message) : NoMatchException(message);
 
 /// <summary>How checking one track of many ended.</summary>
 public enum FixOutcome
@@ -313,7 +317,7 @@ public sealed class FixQueue(
             if (ex is NoMatchException)
             {
                 logger.LogInformation("No match for {Title} ({Track}): {Reason}", track.Title, track.Name, ex.Message);
-                store.AddFailure(track, ex.Message);
+                store.AddFailure(track, ex.Message, ex is WrongVideoException);
             }
             else if (!stopping.IsCancellationRequested)
             {
@@ -401,8 +405,7 @@ public sealed class FixQueue(
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             limit.CancelAfter(TimeSpan.FromMinutes(20));
             var (original, cues, request) = await PrepareAsync(track, true, limit.Token).ConfigureAwait(false);
-            var path = ModelStore.PathOf(ModelStore.Chosen);
-            var model = request.CompareWords && File.Exists(path) ? path : null;
+            var model = request.CompareWords ? ModelStore.Find(ModelStore.Chosen) : null;
             var alignment = await AlignTrackAsync(track, cues, request, model, true, sync.Embedded, limit.Token).ConfigureAwait(false);
             if (model is not null && gpu.ShouldCompare() && Interlocked.Exchange(ref _comparing, 1) == 0)
             {
@@ -429,7 +432,7 @@ public sealed class FixQueue(
             logger.LogInformation("No match for {Title} ({Track}): {Reason}", track.Title, track.Name, ex.Message);
             if (!track.Stream.IsForced)
             {
-                store.AddFailure(track, ex.Message); // forced ones would fill the list, and are rarely worth the work
+                store.AddFailure(track, ex.Message, ex is WrongVideoException); // forced ones would fill the list, and are rarely worth the work
             }
 
             return FixOutcome.NoMatch;
@@ -457,7 +460,8 @@ public sealed class FixQueue(
             spoken ?? "auto",
             spoken is null || written is null || spoken == written,
             (start, length, token) => audio.SamplesAsync(track.Source.Path, track.IndexInFile(voice), start, length, token),
-            many);
+            many,
+            spoken is not null && spoken == written);
         return (original, cues, request);
     }
 
@@ -494,7 +498,29 @@ public sealed class FixQueue(
     {
         if (!track.Stream.IsForced)
         {
-            return await AlignAsync(cues, request, model, share, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await AlignAsync(cues, request, model, share, cancellationToken).ConfigureAwait(false);
+            }
+            catch (NoMatchException ex)
+            {
+                if (await FollowInsideAsync(track, cues, cancellationToken).ConfigureAwait(false) is { } inside)
+                {
+                    return inside;
+                }
+
+                if (ex is OtherVideoException other && await OwnerAsync(track, other.Heard, cancellationToken).ConfigureAwait(false) is { } owner)
+                {
+                    throw new WrongVideoException($"These subtitles are for another episode. The ones for this episode are with {owner}.");
+                }
+
+                if (ex is OtherVideoException)
+                {
+                    throw new WrongVideoException(ex.Message);
+                }
+
+                throw;
+            }
         }
 
         var language = Code(track.Stream.Language);
@@ -543,14 +569,112 @@ public sealed class FixQueue(
         }
     }
 
-    private async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, string? model, bool share, CancellationToken cancellationToken)
+    /// <summary>
+    /// When listening isn't enough, as with a translation: subtitles inside the video are nearly always on time, so the lines can
+    /// follow those, whatever their language. It takes reading the whole video, so it's only done then.
+    /// </summary>
+    private async Task<Alignment?> FollowInsideAsync(Track track, IReadOnlyList<Cue> cues, CancellationToken cancellationToken)
+    {
+        if (!track.Stream.IsExternal)
+        {
+            return null;
+        }
+
+        var language = Code(track.Stream.Language);
+        var inside = track.Source.MediaStreams
+            .Where(s => s.Type == MediaStreamType.Subtitle && !s.IsExternal && !s.IsForced && s.Codec?.ToLowerInvariant() is not ("dvb_teletext" or "eia_608" or "eia_708"))
+            .OrderByDescending(s => language is not null && Code(s.Language) == language && s.IsTextSubtitleStream)
+            .ThenByDescending(s => s.IsTextSubtitleStream)
+            .ThenBy(s => s.Title?.Contains("sign", StringComparison.OrdinalIgnoreCase) == true || s.Title?.Contains("song", StringComparison.OrdinalIgnoreCase) == true)
+            .Take(3).ToList();
+        foreach (var stream in inside)
+        {
+            try
+            {
+                var same = stream.IsTextSubtitleStream && language is not null && Code(stream.Language) == language;
+                var lines = stream.IsTextSubtitleStream
+                    ? SubtitleDocument.Parse(await store.ReadAsync(new Track(track.Item, track.Source, stream), cancellationToken).ConfigureAwait(false)).Cues
+                    : await audio.PictureTimesAsync(track.Source.Path, track.IndexInFile(stream), cancellationToken).ConfigureAwait(false);
+                var found = OtherSubtitles.Find(cues, lines, same);
+                logger.LogInformation("{Name} inside the video {Result} the subtitles of {Title}", stream.DisplayTitle ?? "Subtitles", found is null ? "can't help with" : "match", track.Title);
+                if (found is not null)
+                {
+                    return found;
+                }
+            }
+            catch (Exception ex) when (ex is FormatException or IOException)
+            {
+                logger.LogInformation("{Name} inside the video can't help with the subtitles of {Title}: {Reason}", stream.DisplayTitle ?? "Subtitles", track.Title, ex.Message);
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>The episode of the same season whose subtitles have what was heard, when there is one.</summary>
+    private async Task<string?> OwnerAsync(Track track, IReadOnlyList<IReadOnlyList<HeardWord>> heard, CancellationToken cancellationToken)
+    {
+        if (track.Item is not Episode episode)
+        {
+            return null;
+        }
+
+        var language = Code(track.Stream.Language);
+        foreach (var other in store.Neighbors(episode).Take(40))
+        {
+            foreach (var candidate in store.Tracks(other).Where(t => t.Stream.IsExternal && !t.Stream.IsForced && Code(t.Stream.Language) == language).Take(4))
+            {
+                try
+                {
+                    var lines = SubtitleDocument.Parse(await store.ReadAsync(candidate, cancellationToken).ConfigureAwait(false)).Cues;
+                    if (heard.Count(h => TextMatcher.Find(h, lines) is { } match && Math.Abs(match.Offset) < 300) >= 2)
+                    {
+                        return candidate.Title;
+                    }
+                }
+                catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException)
+                {
+                    logger.LogDebug(ex, "Couldn't read the subtitles of {Title}", other.Name);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, string? model, bool share, CancellationToken cancellationToken)
     {
         void Log(string line) => logger.LogInformation("{Line}", line);
+        return WithEngineAsync(model, share, engine => new Aligner(engine, Log).AlignAsync(cues, request, cancellationToken));
+    }
+
+    /// <summary>What is said in a piece of the video, for an administrator to compare with the subtitles. Null without a speech model.</summary>
+    public async Task<string?> HeardAsync(Track track, double start, double length, CancellationToken cancellationToken)
+    {
+        if (!SpeechEngine.Supported || ModelStore.Find(ModelStore.Chosen) is not { } path || PickAudio(track) is not { } voice)
+        {
+            return null;
+        }
+
+        var samples = await audio.SamplesAsync(track.Source.Path, track.IndexInFile(voice), start, length, cancellationToken).ConfigureAwait(false);
+        var words = await WithEngineAsync(path, false, async engine => engine.FindSpeech(samples).Count == 0 ? [] : await engine.ReadAsync(samples, Code(voice.Language) ?? "auto", cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+        var text = new System.Text.StringBuilder();
+        foreach (var word in words)
+        {
+            text.Append(text.Length > 0 && !TextMatcher.WithoutSpaces(word.Text[0]) ? " " : string.Empty).Append(word.Text);
+        }
+
+        return text.ToString();
+    }
+
+    /// <summary>Does something with the graphics card or the processor, whichever is right here.</summary>
+    private async Task<T> WithEngineAsync<T>(string? model, bool share, Func<SpeechEngine, Task<T>> work)
+    {
         using (var engine = FirstEngine())
         {
             if (model is null)
             {
-                return await new Aligner(engine, Log).AlignAsync(cues, request, cancellationToken).ConfigureAwait(false);
+                return await work(engine).ConfigureAwait(false);
             }
         }
 
@@ -559,7 +683,7 @@ public sealed class FixQueue(
             try
             {
                 using var engine = Engine(model, true, share);
-                return await new Aligner(engine, Log).AlignAsync(cues, request, cancellationToken).ConfigureAwait(false);
+                return await work(engine).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not (NoMatchException or OperationCanceledException or IOException))
             {
@@ -570,7 +694,7 @@ public sealed class FixQueue(
 
         using (var engine = Engine(model, false, share))
         {
-            return await new Aligner(engine, Log).AlignAsync(cues, request, cancellationToken).ConfigureAwait(false);
+            return await work(engine).ConfigureAwait(false);
         }
     }
 
@@ -655,17 +779,6 @@ public sealed class FixQueue(
         }
     }
 
-    /// <summary>An engine for subtitles made while someone watches.</summary>
-    /// <param name="model">The speech model's file.</param>
-    /// <param name="wantGpu">Use the graphics card if there is one that works.</param>
-    /// <param name="onGpu">Whether it does.</param>
-    internal SpeechEngine ListeningEngine(string model, bool wantGpu, out bool onGpu)
-    {
-        FirstEngine().Dispose();
-        onGpu = wantGpu && SpeechEngine.GpuFound;
-        return Engine(model, onGpu);
-    }
-
     private SpeechEngine Engine(string? model, bool useGpu, bool share = false)
         => new(VoiceModel(), model, ModelStore.Chosen.Heads, Threads(share), useGpu, LibraryFolder);
 
@@ -709,7 +822,7 @@ public sealed class FixQueue(
     }
 
     /// <summary>Two-letter code that the speech model knows, or null when the language is unknown.</summary>
-    internal string? Code(string? language)
+    private string? Code(string? language)
     {
         if (string.IsNullOrWhiteSpace(language) || language.ToLowerInvariant() is "und" or "mis" or "mul" or "zxx" or "unk")
         {
@@ -735,6 +848,11 @@ public sealed class FixQueue(
     /// <summary>What was changed, without what to do next.</summary>
     public static string DescribeMove(Change change)
     {
+        if (change.Deleted)
+        {
+            return "Deleted.";
+        }
+
         static string By(double offset) => $"{Math.Abs(offset).ToString("0.0", CultureInfo.InvariantCulture)} seconds {(offset > 0 ? "later" : "earlier")}";
         var offset = Math.Abs(change.Offset).ToString("0.0", CultureInfo.InvariantCulture);
         return change.OffsetEnd is { } end
