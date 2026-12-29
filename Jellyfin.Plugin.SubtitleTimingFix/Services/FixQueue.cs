@@ -465,20 +465,35 @@ public sealed class FixQueue(
         }
     }
 
+    private readonly ConcurrentDictionary<string, string> _spoken = new();
+
     private async Task<(byte[] Original, IReadOnlyList<Cue> Cues, AlignRequest Request)> PrepareAsync(Track track, bool many, CancellationToken cancellationToken)
     {
         var original = await store.ReadAsync(track, cancellationToken).ConfigureAwait(false);
         var cues = SubtitleDocument.Parse(original).Cues;
         var voice = PickAudio(track) ?? throw new NoMatchException("This video has no audio.");
-        var spoken = Code(voice.Language);
         var written = Code(track.Stream.Language);
+
+        // Many files don't say which language is spoken. Once heard, it's known for the video's other subtitles too.
+        var untold = $"{track.Source.Path}|{track.Source.Size}|{track.IndexInFile(voice)}";
+        var spoken = Code(voice.Language) ?? _spoken.GetValueOrDefault(untold);
         var request = new AlignRequest(
             (track.Source.RunTimeTicks ?? 0) / (double)TimeSpan.TicksPerSecond,
             spoken ?? "auto",
             spoken is null || written is null || spoken == written,
             (start, length, token) => audio.SamplesAsync(track.Source.Path, track.IndexInFile(voice), start, length, token),
             many,
-            spoken is not null && spoken == written);
+            spoken is not null && spoken == written,
+            written,
+            language =>
+            {
+                if (_spoken.Count > 5000)
+                {
+                    _spoken.Clear();
+                }
+
+                _spoken[untold] = language;
+            });
         return (original, cues, request);
     }
 
