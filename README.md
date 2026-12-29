@@ -4,7 +4,7 @@ A Jellyfin plugin that moves subtitles that are too early or too late to the rig
 
 - **Only when asked.** Nothing runs by itself, unless you turn on the check of new movies and episodes.
 - **One or many.** Administrators can also sync a season, a whole show or everything at once.
-- **Where people find it.** With [Jellyfin Enhanced](https://github.com/n00bcodr/Jellyfin-Enhanced), it's in the **Report issue** window, under **Subtitles**. Where that isn't offered, it's in the ⋮ menu of an episode or movie.
+- **Where people find it.** With [Jellyfin Enhanced](https://github.com/n00bcodr/Jellyfin-Enhanced), it's in the **Report issue** window, under **Subtitles**. Where that isn't offered, it's in the ⋮ menu of an episode or movie. While watching, the video player's subtitle menu has **Sync these subtitles**.
 - **Little work for the server.** It listens to about half a minute near the start and another near the end instead of the whole video, one video at a time.
 - **Different languages.** If the audio and the subtitles are in the same language, it recognizes the words. If they aren't, it compares when people talk with when lines appear.
 - **Subtitles made for another film speed** (such as 25 instead of 23.976 frames per second) are stretched to fit.
@@ -36,7 +36,11 @@ Jellyfin must be allowed to write in the folder where the subtitles are.
 - **Subtitle files next to the video** (`.srt`, `.vtt`, `.ass`, `.ssa`) are changed in place. Only the times change; text, styling and encoding stay as they were. If the file is a hard link or a symbolic link, the other copy isn't touched.
 - **Subtitles inside the video** aren't touched. The moved copy is saved as a new track called **Timing fixed**, next to the video or in Jellyfin's metadata folder, depending on the library's setting.
 
-Start the video again after a fix; a player that is already open keeps the old times.
+## While watching
+
+Choose the subtitles in the video player, open the subtitle menu again and press **Sync these subtitles**. The video keeps playing, and the moved subtitles appear by themselves, with **Undo** next to the result. For subtitles inside the video, and ones burned into the picture, the video reloads for a moment at the same place.
+
+After a fix from anywhere else, start the video again; a player that is already open keeps the old times.
 
 ## Sync a season, a show or everything
 
@@ -89,6 +93,8 @@ The speech engine uses Vulkan, which works with Intel, NVIDIA and AMD cards. In 
 
 - **Intel and AMD:** pass `/dev/dri` to the container. The drivers are part of Jellyfin's ffmpeg package.
 - **NVIDIA:** use the NVIDIA runtime with `NVIDIA_DRIVER_CAPABILITIES=all`. The usual `compute,video,utility` leaves Vulkan out.
+
+A virtual machine that hides AVX2 from its programs, as Proxmox's default processor types do, can use the card too. Giving it the processor type `host` still makes everything that runs on the processor faster.
 
 Without a usable card, or if its driver fails, the processor does the work. If a driver ever takes Jellyfin down, the plugin notices after the restart and stops using the card until you press **Try the graphics card again**.
 

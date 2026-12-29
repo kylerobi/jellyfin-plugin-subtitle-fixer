@@ -62,6 +62,8 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
                 t.Id,
                 Name = versions > 1 ? $"{t.Name} ({t.Source.Name})" : t.Name,
                 t.Stream.Language,
+                t.Stream.Index,
+                SourceId = t.Source.Id,
                 Key = IsAdmin ? t.Key : null // has the file's path in it
             })
         });
@@ -166,7 +168,7 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
         {
             Total = found.Count,
             Syncs = all.Where(c => c.SyncId is not null).GroupBy(c => c.SyncId).Take(20).Select(g => new { Id = g.Key, Name = g.First().SyncName, Count = g.Count(), g.First().When }),
-            Changes = found.Skip(start).Take(100).Select(c => new { c.Id, c.ItemId, c.Path, c.Title, c.TrackName, c.ByHand, New = c.SyncName is not null && c.SyncId is null, c.When, Message = FixQueue.Describe(c).Split(". ")[0].TrimEnd('.') + "." })
+            Changes = found.Skip(start).Take(100).Select(c => new { c.Id, c.ItemId, c.Path, c.Title, c.TrackName, c.ByHand, New = c.SyncName is not null && c.SyncId is null, c.When, Message = FixQueue.DescribeMove(c) })
         });
     }
 
@@ -319,6 +321,9 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
         job.Id,
         job.State,
         job.Message,
+        Moved = job.Change is null ? null : FixQueue.DescribeMove(job.Change),
+        job.TrackId,
+        NewFile = job.Change?.Created == true,
         ChangeId = job.Change is { } change && (IsAdmin || change.UserId == UserId) ? change.Id : (Guid?)null
     };
 }

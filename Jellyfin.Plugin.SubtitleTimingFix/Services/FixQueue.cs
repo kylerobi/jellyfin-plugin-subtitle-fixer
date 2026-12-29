@@ -26,6 +26,9 @@ public sealed class FixJob
 
     public Change? Change { get; set; }
 
+    /// <summary>Gets or sets the track that has the moved subtitles.</summary>
+    public string? TrackId { get; set; }
+
     public DateTime Finished { get; set; } = DateTime.MaxValue;
 }
 
@@ -193,6 +196,7 @@ public sealed class FixQueue(
         {
             job.Message = "Saving…";
             job.Change = await store.SaveAsync(track, original, alignment, false, job.UserId, cancellationToken).ConfigureAwait(false);
+            job.TrackId = track.IdAfter(job.Change);
             job.Message = Describe(job.Change);
         }
 
@@ -471,16 +475,19 @@ public sealed class FixQueue(
     }
 
     public static string Describe(Change change)
+        => DescribeMove(change) + (change.Created
+            ? " Saved as a new subtitle track named \"Timing fixed\"; pick it in the player."
+            : " Start the video again to see the difference.");
+
+    /// <summary>What was changed, without what to do next.</summary>
+    public static string DescribeMove(Change change)
     {
         static string By(double offset) => $"{Math.Abs(offset).ToString("0.0", CultureInfo.InvariantCulture)} seconds {(offset > 0 ? "later" : "earlier")}";
         var offset = Math.Abs(change.Offset).ToString("0.0", CultureInfo.InvariantCulture);
-        var moved = change.OffsetEnd is { } end
+        return change.OffsetEnd is { } end
             ? $"Moved {By(change.Offset)} at the start and {By(end)} at the end, with the lines in between matched along the way."
             : change.Scale == 1
             ? $"Moved {offset} seconds {(change.Offset > 0 ? "later" : "earlier")}."
             : $"Changed the speed to match this video and moved {offset} seconds {(change.Offset > 0 ? "later" : "earlier")}.";
-        return moved + (change.Created
-            ? " Saved as a new subtitle track named \"Timing fixed\"; pick it in the player."
-            : " Start the video again to see the difference.");
     }
 }
