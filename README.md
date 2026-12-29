@@ -15,7 +15,7 @@ A Jellyfin plugin that moves subtitles that are too early or too late to the rig
 ## What it can't do
 
 - Picture subtitles (Blu-ray PGS, DVD VobSub) have no text times to change.
-- Subtitles for a very different cut of the video, such as an extended edition with lines this video doesn't have, can't be fitted. The plugin says so and changes nothing. If the subtitles are in another language than the audio, it can only follow one shift or another film speed.
+- Subtitles for a longer cut of the video keep the lines of scenes this video doesn't have; those flash by at the cut. When there are too many of them, or it isn't clear where the videos differ, the plugin says so and changes nothing. If the subtitles are in another language than the audio, it can only follow one shift or another film speed.
 - The option shows in Jellyfin's web client and in apps built on it. Other apps don't load it, but they do play the fixed subtitles.
 - Automatic fixing needs Jellyfin on Linux (x64 or arm64), which includes the Docker image. On other systems the plugin loads, but only shifting by hand is available.
 
@@ -50,10 +50,23 @@ In **Sync now**, search for a show and press **Sync all episodes**, or **Seasons
 
 - Several subtitles are checked at the same time if the server can handle it (see **Subtitles checked at the same time** below). The tab shows how far it is and whether the graphics card or the processor recognizes the words, and **Stop** ends it. **Resume** carries on with a stopped sync later, from the same place. After a restart of Jellyfin it carries on where it was.
 - It waits while someone is watching (you can turn that off), and fixes that people ask for are done in between.
-- Nobody looks at each result, so it's more careful than a single fix: subtitles that are less than a second off are left alone, and so are ones you matched by hand and forced subtitles.
+- Nobody looks at each result, so it's more careful than a single fix: subtitles that are less than a second off are left alone, and so are ones you matched by hand.
 - Subtitles inside the videos are skipped unless you tick the option. They're nearly always right, and getting them out means reading each whole video.
 - The next sync only checks subtitles that are new or changed, unless you tick **Check ones again that were checked before**.
 - **History** lists everything that was moved. **Undo all** puts back the originals of a whole sync, as far as they're still kept: the newest 2,000 fixes, for 30 days unless you change it.
+
+### In Jellyfin's tasks
+
+While a sync or **Try all again** runs, it's also shown under Jellyfin's running tasks, with its progress and a stop button. In **Dashboard → Scheduled Tasks** you can start **Sync subtitles** yourself or give it a schedule: it carries on with a stopped sync, or checks everything that is new or changed.
+
+### Forced subtitles
+
+Forced subtitles only have the few lines spoken in another language. That's usually too little to match by listening, so the plugin looks for the same lines in the video's **full subtitles in the same language**. It matches those to the audio and puts the forced lines at the same places.
+
+- The full subtitles can be a file next to the video or a track inside it. A sync only uses the ones inside when you tick the option for subtitles inside the videos.
+- They don't need the right times themselves, and the wording may differ a little.
+- Without full subtitles it still tries by listening. That works when the lines are in the language that is spoken and close together; otherwise the file is left alone. Once there are full subtitles, the next sync tries again.
+- Forced subtitles that a sync can't match aren't listed under **Couldn't be matched**. You can still match them by hand from **Sync now** by searching for the video.
 
 ### New movies and episodes
 
@@ -65,7 +78,7 @@ Under **Settings → Subtitle languages** you can limit new videos, seasons, sho
 
 ## Match by hand
 
-The **Sync now** tab also lists what the plugin couldn't match, with **Try again** and **Match by hand**. A single try is a little less strict than a sync of many, so it can find a match that the sync left alone. You can search for any other video there too, and **History** has **Match again by hand** for subtitles that were moved.
+The **Sync now** tab also lists what the plugin couldn't match, with **Try again** and **Match by hand**. **Try all again** does the whole list in the background, which is useful after an update of the plugin. Subtitles that are deleted, or whose video is, disappear from the list by themselves. A single try is a little less strict than a sync of many, so it can find a match that the sync left alone. You can search for any other video there too, and **History** has **Match again by hand** for subtitles that were moved.
 
 1. Press play and listen for a sentence that's in the list.
 2. Press **Said now** next to that line at the moment it starts.

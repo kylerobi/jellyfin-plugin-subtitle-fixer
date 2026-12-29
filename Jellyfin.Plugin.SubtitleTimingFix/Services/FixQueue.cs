@@ -30,6 +30,44 @@ public sealed class FixJob
     public string? TrackId { get; set; }
 
     public DateTime Finished { get; set; } = DateTime.MaxValue;
+
+    /// <summary>Gets or sets a value indicating whether it's one of many, so it lets others go first and shares the processor.</summary>
+    public bool OneOfMany { get; set; }
+
+    /// <summary>Gets or sets what ends when the job does.</summary>
+    public Task Work { get; set; } = Task.CompletedTask;
+}
+
+/// <summary>How far trying all failed ones again is.</summary>
+public sealed class RetryRun(int total) : IDisposable
+{
+    private int _done;
+    private int _fixed;
+
+    public int Total => total;
+
+    public int Done => _done;
+
+    /// <summary>Gets how many are right now: moved, or on time after all.</summary>
+    public int Fixed => _fixed;
+
+    public bool Running { get; set; } = true;
+
+    public bool Stopped { get; set; }
+
+    internal CancellationTokenSource Stop { get; } = new();
+
+    internal void Add(bool right)
+    {
+        if (right)
+        {
+            Interlocked.Increment(ref _fixed);
+        }
+
+        Interlocked.Increment(ref _done);
+    }
+
+    public void Dispose() => Stop.Dispose();
 }
 
 /// <summary>How checking one track of many ended.</summary>
@@ -113,7 +151,10 @@ public sealed class FixQueue(
     public FixJob? Find(Guid id) => _jobs.GetValueOrDefault(id);
 
     /// <summary>Starts fixing a track. The same track asked for twice is one job. Null when too many are waiting.</summary>
-    public FixJob? Start(Track track, Guid userId)
+    /// <param name="track">The subtitles.</param>
+    /// <param name="userId">Who asked.</param>
+    /// <param name="many">Set when it's one of many: stops it.</param>
+    public FixJob? Start(Track track, Guid userId, CancellationToken? many = null)
     {
         lock (_lock)
         {
@@ -125,6 +166,7 @@ public sealed class FixQueue(
             var active = _jobs.Values.Where(j => j.State is "waiting" or "running").ToList();
             if (active.FirstOrDefault(j => j.Key == track.Key) is { } same)
             {
+                same.OneOfMany &= many is not null;
                 return same;
             }
 
@@ -133,11 +175,105 @@ public sealed class FixQueue(
                 return null;
             }
 
-            var job = new FixJob { Key = track.Key, UserId = userId };
+            var job = new FixJob { Key = track.Key, UserId = userId, OneOfMany = many is not null };
             _jobs[job.Id] = job;
-            _ = Task.Run(() => RunAsync(job, track, lifetime.ApplicationStopping));
+            job.Work = Task.Run(() => RunAsync(job, track, many ?? lifetime.ApplicationStopping));
             return job;
         }
+    }
+
+    /// <summary>Gets the last time all failed ones were tried again, since Jellyfin started.</summary>
+    public RetryRun? Retry { get; private set; }
+
+    /// <summary>Tries everything again that couldn't be matched, in the background.</summary>
+    public void RetryAll(Guid userId)
+    {
+        lock (_lock)
+        {
+            if (Retry is { Running: true })
+            {
+                return;
+            }
+
+            _ = store.ForgetDeleted();
+            var failures = store.Failures();
+            Retry?.Dispose();
+            Retry = new RetryRun(failures.Count);
+            var run = Retry;
+            _ = Task.Run(() => RetryAsync(run, failures, userId));
+        }
+    }
+
+    public void StopRetry()
+    {
+        lock (_lock)
+        {
+            if (Retry is { Running: true } run)
+            {
+                run.Stopped = true;
+                run.Stop.Cancel();
+            }
+        }
+    }
+
+    private async Task RetryAsync(RetryRun run, IReadOnlyList<Failure> failures, Guid userId)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(run.Stop.Token, lifetime.ApplicationStopping);
+        try
+        {
+            await Parallel.ForEachAsync(failures, new ParallelOptions { MaxDegreeOfParallelism = Most, CancellationToken = stop.Token }, async (failure, token) =>
+            {
+                var right = false;
+                try
+                {
+                    right = await RetryAsync(failure, userId, token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogError(ex, "Couldn't try the subtitles of {Title} again", failure.Title);
+                }
+
+                if (right || !token.IsCancellationRequested)
+                {
+                    run.Add(right);
+                }
+            }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopped. The rest is still in the list.
+        }
+        finally
+        {
+            lock (_lock)
+            {
+                run.Running = false;
+            }
+        }
+    }
+
+    private async Task<bool> RetryAsync(Failure failure, Guid userId, CancellationToken cancellationToken)
+    {
+        if (!store.Failures().Any(f => f.Key == failure.Key) || store.FindVideo(failure.ItemId, null) is not { } video)
+        {
+            return false; // taken off the list meanwhile, or the video is gone
+        }
+
+        if (store.Tracks(video).FirstOrDefault(t => t.Key == failure.Key) is not { } track)
+        {
+            store.RemoveFailure(failure.Key);
+            return false;
+        }
+
+        FixJob? job;
+        while ((job = Start(track, userId, cancellationToken)) is null)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
+        }
+
+        // Its own jobs end by themselves when stopped. Waiting for that keeps the next run from joining one that is ending.
+        await (job.OneOfMany ? job.Work : job.Work.WaitAsync(cancellationToken)).ConfigureAwait(false);
+        return job.State == "done";
     }
 
     private async Task RunAsync(FixJob job, Track track, CancellationToken stopping)
@@ -145,10 +281,13 @@ public sealed class FixQueue(
         IDisposable turn;
         try
         {
-            turn = await Turns.EnterAsync(store.Target(track), true, stopping).ConfigureAwait(false);
+            turn = await Turns.EnterAsync(store.Target(track), !job.OneOfMany, stopping).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
+            job.Message = "This was stopped.";
+            job.Finished = DateTime.UtcNow;
+            job.State = "failed";
             return;
         }
 
@@ -167,6 +306,7 @@ public sealed class FixQueue(
             {
                 NoMatchException or IOException or PlatformNotSupportedException => ex.Message,
                 FormatException => "This subtitle file has no times that the plugin can read.",
+                OperationCanceledException when stopping.IsCancellationRequested => "This was stopped.",
                 OperationCanceledException => "This took too long and was stopped.",
                 _ => "Something went wrong. The details are in Jellyfin's log."
             };
@@ -206,7 +346,7 @@ public sealed class FixQueue(
         Alignment alignment;
         try
         {
-            alignment = await AlignAsync(cues, request, model, false, cancellationToken).ConfigureAwait(false);
+            alignment = await AlignTrackAsync(track, cues, request, model, job.OneOfMany, true, cancellationToken).ConfigureAwait(false);
         }
         catch (NoMatchException) when (model is null && download is not null)
         {
@@ -225,7 +365,7 @@ public sealed class FixQueue(
             }
 
             job.Message = "Listening to the audio…";
-            alignment = await AlignAsync(cues, request, model, false, cancellationToken).ConfigureAwait(false);
+            alignment = await AlignTrackAsync(track, cues, request, model, job.OneOfMany, true, cancellationToken).ConfigureAwait(false);
         }
 
         if (alignment.Points is null && alignment.Scale == 1 && Math.Abs(alignment.Offset) < 0.15)
@@ -263,7 +403,7 @@ public sealed class FixQueue(
             var (original, cues, request) = await PrepareAsync(track, true, limit.Token).ConfigureAwait(false);
             var path = ModelStore.PathOf(ModelStore.Chosen);
             var model = request.CompareWords && File.Exists(path) ? path : null;
-            var alignment = await AlignAsync(cues, request, model, true, limit.Token).ConfigureAwait(false);
+            var alignment = await AlignTrackAsync(track, cues, request, model, true, sync.Embedded, limit.Token).ConfigureAwait(false);
             if (model is not null && gpu.ShouldCompare() && Interlocked.Exchange(ref _comparing, 1) == 0)
             {
                 _ = Task.Run(() => CompareAsync(request, cues, model, lifetime.ApplicationStopping), CancellationToken.None);
@@ -287,7 +427,11 @@ public sealed class FixQueue(
         catch (NoMatchException ex)
         {
             logger.LogInformation("No match for {Title} ({Track}): {Reason}", track.Title, track.Name, ex.Message);
-            store.AddFailure(track, ex.Message);
+            if (!track.Stream.IsForced)
+            {
+                store.AddFailure(track, ex.Message); // forced ones would fill the list, and are rarely worth the work
+            }
+
             return FixOutcome.NoMatch;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -336,6 +480,67 @@ public sealed class FixQueue(
             },
             SpeechEngine.Doing
         };
+    }
+
+    /// <summary>Forced subtitles only have the lines in another language. Those are too few to go by, so the full subtitles help.</summary>
+    /// <param name="track">The subtitles to move.</param>
+    /// <param name="cues">Their lines.</param>
+    /// <param name="request">About the video.</param>
+    /// <param name="model">The speech model, or null when it isn't there or can't help.</param>
+    /// <param name="share">Whether to share the processor with other checks.</param>
+    /// <param name="embedded">Whether full subtitles inside the video may be used, which means reading the whole video.</param>
+    /// <param name="cancellationToken">Stops it.</param>
+    private async Task<Alignment> AlignTrackAsync(Track track, IReadOnlyList<Cue> cues, AlignRequest request, string? model, bool share, bool embedded, CancellationToken cancellationToken)
+    {
+        if (!track.Stream.IsForced)
+        {
+            return await AlignAsync(cues, request, model, share, cancellationToken).ConfigureAwait(false);
+        }
+
+        var language = Code(track.Stream.Language);
+        var full = store.Tracks(track.Item)
+            .Where(t => t.Source.Id == track.Source.Id && t.Id != track.Id && !t.Stream.IsForced && Code(t.Stream.Language) == language && (t.Stream.IsExternal || embedded))
+            .OrderByDescending(t => t.Stream.IsExternal)
+            .ThenBy(t => t.Stream.IsHearingImpaired)
+            .Take(3).ToList();
+        foreach (var other in full)
+        {
+            Alignment? found;
+            try
+            {
+                var lines = SubtitleDocument.Parse(await store.ReadAsync(other, cancellationToken).ConfigureAwait(false)).Cues;
+                if (lines.Count <= cues.Count || LineMatcher.Find(cues, lines, t => t) is null)
+                {
+                    continue; // costs nothing, unlike listening
+                }
+
+                // The full subtitles can be off themselves.
+                var right = await AlignAsync(lines, request, model, share, cancellationToken).ConfigureAwait(false);
+                found = LineMatcher.Find(cues, lines, right.Apply);
+            }
+            catch (Exception ex) when (ex is NoMatchException or FormatException or IOException)
+            {
+                logger.LogInformation("{Name} can't help with the forced subtitles of {Title}: {Reason}", other.Name, track.Title, ex.Message);
+                continue;
+            }
+
+            if (found is not null)
+            {
+                logger.LogInformation("The forced subtitles of {Title} follow {Name}", track.Title, other.Name);
+                return found;
+            }
+        }
+
+        try
+        {
+            return await AlignAsync(cues, request, model, share, cancellationToken).ConfigureAwait(false);
+        }
+        catch (NoMatchException)
+        {
+            throw new NoMatchException(full.Count == 0
+                ? "Forced subtitles have too few lines to match by listening. Add full subtitles in the same language, and try again: the plugin then uses those."
+                : "These forced subtitles have too few lines to match by listening, and the full subtitles of this video don't have the same lines or couldn't be matched either.");
+        }
     }
 
     private async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, string? model, bool share, CancellationToken cancellationToken)
