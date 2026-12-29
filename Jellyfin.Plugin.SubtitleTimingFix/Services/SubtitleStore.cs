@@ -4,7 +4,7 @@ using System.Text.Json;
 using Jellyfin.Plugin.SubtitleTimingFix.Timing;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
-using MediaBrowser.Controller.MediaEncoding;
+using MediaBrowser.Controller.IO;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
@@ -27,7 +27,12 @@ public sealed record Track(Video Item, MediaSourceInfo Source, MediaStream Strea
     public string Key => $"{Item.Id:N}/{Source.Id}/{(Stream.IsExternal ? Stream.Path : IndexInFile(Stream))}";
 
     /// <summary>Gets the same without the file's path, for people who aren't administrators.</summary>
-    public string Id => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Key)))[..24];
+    public string Id => IdOf(Key);
+
+    /// <summary>The id of the track that a change to this one ends up in: itself, or a new file for subtitles inside the video.</summary>
+    public string IdAfter(Change change) => IdOf($"{Item.Id:N}/{Source.Id}/{change.Path}");
+
+    private static string IdOf(string key) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..24];
 
     /// <summary>
     /// The number ffmpeg knows a stream of the video file by. Jellyfin's own numbers count external subtitles first, so they
@@ -49,7 +54,8 @@ public sealed record Failure(string Key, Guid ItemId, string Title, string Track
 public sealed class SubtitleStore(
     ILibraryManager library,
     IMediaSourceManager sources,
-    ISubtitleEncoder subtitles,
+    AudioReader reader,
+    IPathManager paths,
     ILibraryMonitor monitor,
     IProviderManager providers,
     IFileSystem fileSystem,
@@ -58,6 +64,7 @@ public sealed class SubtitleStore(
     private const int Kept = 1000;
     private const int KeptChanges = 10000; // syncing everything can change thousands
     private readonly Lock _lock = new();
+    private readonly SemaphoreSlim _refresh = new(1, 1);
     private State? _state;
 
     private sealed record State(List<Change> Changes, List<Failure> Failures);
@@ -95,22 +102,16 @@ public sealed class SubtitleStore(
         return stream.IsTextSubtitleStream && stream.Codec?.ToLowerInvariant() is not ("dvb_teletext" or "eia_608" or "eia_708");
     }
 
-    /// <summary>The subtitles as a file. Embedded ones are taken out of the video by Jellyfin, which keeps a copy in its cache.</summary>
-    public async Task<byte[]> ReadAsync(Track track, CancellationToken cancellationToken)
-    {
-        if (track.Stream.IsExternal)
-        {
-            return await File.ReadAllBytesAsync(track.Stream.Path, cancellationToken).ConfigureAwait(false);
-        }
-
-        var stream = await subtitles.GetSubtitles(track.Item, track.Source.Id, track.Stream.Index, Extension(track.Stream), 0, 0, true, cancellationToken).ConfigureAwait(false);
-        await using (stream.ConfigureAwait(false))
-        {
-            using var copy = new MemoryStream();
-            await stream.CopyToAsync(copy, cancellationToken).ConfigureAwait(false);
-            return copy.ToArray();
-        }
-    }
+    /// <summary>The subtitles as a file. Embedded ones are taken out of the video.</summary>
+    public Task<byte[]> ReadAsync(Track track, CancellationToken cancellationToken)
+        => track.Stream.IsExternal
+            ? File.ReadAllBytesAsync(track.Stream.Path, cancellationToken)
+            : reader.SubtitlesAsync(
+                track.Source.Path,
+                track.IndexInFile(track.Stream),
+                Extension(track.Stream) == "ass",
+                track.Stream.Codec?.ToLowerInvariant() is not ("ass" or "ssa" or "subrip" or "srt"),
+                cancellationToken);
 
     private static string Extension(MediaStream stream) => stream.Codec?.ToLowerInvariant() is "ass" or "ssa" ? "ass" : "srt";
 
@@ -159,7 +160,7 @@ public sealed class SubtitleStore(
         }
 
         Written?.Invoke(path);
-        Refresh(track.Item);
+        Refresh(track.Item, created);
         logger.LogInformation("Moved subtitles of {Title} ({Track}) by {Offset:0.00} s, speed x{Scale:0.#####}, {Points} points: {Path}", track.Title, track.Name, change.Offset, alignment.Scale, alignment.Points?.Count ?? 1, path);
         return change;
     }
@@ -219,7 +220,7 @@ public sealed class SubtitleStore(
 
         if (library.GetItemById(change.ItemId) is { } item)
         {
-            Refresh(item);
+            Refresh(item, change.Created);
         }
 
         if (File.Exists(change.Path))
@@ -358,8 +359,43 @@ public sealed class SubtitleStore(
         }
     }
 
-    private void Refresh(BaseItem item)
-        => providers.QueueRefresh(item.Id, new MetadataRefreshOptions(new DirectoryService(fileSystem)), RefreshPriority.High);
+    /// <summary>
+    /// Lets Jellyfin look at the video's files again. A file more or less renumbers the subtitles inside the video, while Jellyfin
+    /// keeps what it took out of the video under the old numbers, and would show the wrong language. So that is thrown away.
+    /// </summary>
+    private void Refresh(BaseItem item, bool renumbered)
+    {
+        var options = new MetadataRefreshOptions(new DirectoryService(fileSystem));
+        if (!renumbered)
+        {
+            providers.QueueRefresh(item.Id, options, RefreshPriority.High);
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            await _refresh.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await providers.RefreshFullItem(item, options, CancellationToken.None).ConfigureAwait(false);
+                foreach (var source in sources.GetStaticMediaSources(item, false))
+                {
+                    if (paths.GetSubtitleFolderPath(source.Id) is { } folder && Directory.Exists(folder))
+                    {
+                        Directory.Delete(folder, true);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Couldn't refresh {Title}", item.Name);
+            }
+            finally
+            {
+                _refresh.Release();
+            }
+        });
+    }
 
     private static string Hash(byte[] content) => Convert.ToHexString(SHA256.HashData(content));
 
