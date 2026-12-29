@@ -10,7 +10,11 @@
         <div class="content-primary">
             <style>
                 #SubtitleTimingFixPage { --stf-green: #096b48; --stf-round: 8px; --stf-card: 1.2rem; }
-                #SubtitleTimingFixPage h2.sectionTitle { margin-top: 1.8em; }
+                #SubtitleTimingFixPage .stf-tabs { display: flex; gap: .2em; margin: 0 0 1.4em; border-bottom: 1px solid rgba(128,128,128,.3); overflow-x: auto; scrollbar-width: none; }
+                #SubtitleTimingFixPage .stf-tabs button { flex: none; margin: 0 0 -1px; padding: .75em .95em; background: none; border: 0; border-bottom: 2px solid transparent; border-radius: var(--stf-round) var(--stf-round) 0 0; color: inherit; font: inherit; opacity: .75; cursor: pointer; }
+                #SubtitleTimingFixPage .stf-tabs button:hover, #SubtitleTimingFixPage .stf-tabs button:focus-visible { opacity: 1; background: rgba(128,128,128,.12); }
+                #SubtitleTimingFixPage .stf-tabs button[aria-selected="true"] { opacity: 1; border-bottom-color: #0c8a5d; font-weight: 600; }
+                #SubtitleTimingFixPage .stf-badge { margin-left: .5em; padding: .1em .55em; border-radius: 1em; background: var(--stf-green); color: #fff; font-size: .8em; font-weight: 600; }
                 #SubtitleTimingFixPage button.emby-button { border-radius: 2rem; }
                 #SubtitleTimingFixPage .stf-main { background: var(--stf-green); color: #fff; }
                 #SubtitleTimingFixPage .stf-card { padding: 1em 1.2em; border-radius: var(--stf-card); background: rgba(255,255,255,.05); box-shadow: inset 0 1px #fff2; }
@@ -18,13 +22,17 @@
                 #SubtitleTimingFixPage .stf-row { display: flex; flex-wrap: wrap; align-items: center; gap: .4em 1em; }
                 #SubtitleTimingFixPage .stf-row > div:first-child { flex: 1 1 16em; min-width: 0; overflow-wrap: anywhere; }
                 #SubtitleTimingFixPage .stf-row button { margin: 0; }
+                #SubtitleTimingFixPage .stf-row > .stf-tracks { flex: 1 0 100%; display: flex; flex-direction: column; gap: .5em; padding-left: 1em; box-sizing: border-box; }
                 #SubtitleTimingFixPage .stf-small { font-size: .88em; opacity: .75; }
                 #SubtitleTimingFixPage .stf-text { width: 100%; box-sizing: border-box; padding: .6em .7em; border-radius: var(--stf-round); border: 1px solid transparent; background: rgba(0,0,0,.35); color: inherit; font: inherit; }
                 #SubtitleTimingFixPage .stf-text:focus { outline: none; border-color: #fff; }
                 #SubtitleTimingFixPage .stf-hits { margin-top: .6em; }
-                #SubtitleTimingFixPage #Bench { margin-top: 1em; scroll-margin-top: 6em; }
+                #SubtitleTimingFixPage #Bench { margin-top: 1.4em; scroll-margin-top: 6em; }
                 #SubtitleTimingFixPage #Bench h3 { margin-top: 0; overflow-wrap: anywhere; }
                 #SubtitleTimingFixPage #Bench ol.stf-steps { margin: .4em 0 1em; padding-left: 1.3em; line-height: 1.5; }
+                @media (max-width: 40em) { #SubtitleTimingFixPage #Hits > .stf-row > div:first-child { flex-basis: 100%; } }
+                #SubtitleTimingFixPage progress { display: block; width: 100%; height: .5em; margin: .8em 0; accent-color: #0c8a5d; }
+                #SubtitleTimingFixPage summary { cursor: pointer; }
                 #SubtitleTimingFixPage audio { width: 100%; margin: .6em 0; }
                 #SubtitleTimingFixPage .stf-screen { display: flex; align-items: center; justify-content: center; text-align: center; white-space: pre-line; min-height: 4.2em; padding: .6em 1em; border-radius: var(--stf-round); background: #000; color: #fff; font-size: 1.15em; }
                 #SubtitleTimingFixPage .stf-lines { height: 18em; overflow-y: auto; margin: .8em 0; border-radius: var(--stf-round); background: rgba(0,0,0,.25); }
@@ -40,14 +48,58 @@
             <p class="fieldDescription" style="margin-top:0">People can ask for subtitles that are too early or too late to be moved to the right time. The option is in Jellyfin Enhanced's report window, under Subtitles. Where that isn't offered, it's in the menu (⋮) of an episode or movie. The plugin listens to a small part of the audio and moves the whole file by the difference. The original is kept, so every change can be undone.</p>
             <p id="Unsupported" hidden>Jellyfin doesn't run on Linux (x64 or arm64) here, so the plugin can't listen to audio. You can still match subtitles by hand.</p>
 
-            <h2 class="sectionTitle">Match by hand</h2>
-            <p class="fieldDescription">Subtitles the plugin couldn't match are listed here. Listen to a piece of the audio and say which line you hear. Subtitles it did change can be matched again from the list at the bottom of this page.</p>
-            <div id="Failures" class="stf-list"></div>
-            <div style="margin-top:1em">
-                <label for="Search" class="stf-small">Or pick any episode or movie</label>
-                <input id="Search" class="stf-text" type="search" placeholder="Search by name" autocomplete="off">
-                <div id="Hits" class="stf-list stf-hits"></div>
+            <div class="stf-tabs" id="Tabs" role="tablist">
+                <button type="button" role="tab" id="TabSync" aria-controls="PanelSync" aria-selected="true">Sync now<span id="Waiting" class="stf-badge" hidden></span></button>
+                <button type="button" role="tab" id="TabSettings" aria-controls="PanelSettings" aria-selected="false" tabindex="-1">Settings</button>
+                <button type="button" role="tab" id="TabHistory" aria-controls="PanelHistory" aria-selected="false" tabindex="-1">History</button>
             </div>
+
+            <div id="PanelSync" role="tabpanel" aria-labelledby="TabSync">
+                <div id="Progress" class="stf-card" role="status" hidden>
+                    <div class="stf-row">
+                        <div><b id="ProgressName"></b><div id="ProgressText" class="stf-small"></div></div>
+                        <button is="emby-button" type="button" id="Stop" class="raised emby-button">Stop</button>
+                    </div>
+                    <progress id="ProgressBar" max="1" value="0" aria-label="Progress"></progress>
+                    <div id="ProgressCounts" class="stf-small"></div>
+                    <div id="ProgressDoing" class="stf-small"></div>
+                    <div id="ProgressNext" class="stf-small"></div>
+                </div>
+
+                <div id="NewState" class="stf-small" style="margin-top:.6em" role="status"></div>
+                <div style="margin-top:1em">
+                    <label for="Search" class="stf-small">Find a show, episode or movie</label>
+                    <input id="Search" class="stf-text" type="search" placeholder="Search by name" autocomplete="off">
+                    <div id="Hits" class="stf-list stf-hits"></div>
+                </div>
+
+                <div id="Many">
+                    <div class="stf-row" style="margin:1.4em 0 .8em">
+                        <div>Or check every movie and episode. With a large library this takes hours or days. It does one at a time and carries on after a restart.</div>
+                        <button is="emby-button" type="button" id="SyncAll" class="raised emby-button stf-main">Sync everything</button>
+                    </div>
+                    <details class="stf-card">
+                        <summary>Options for shows, seasons and everything</summary>
+                        <div class="checkboxContainer checkboxContainer-withDescription" style="margin-top:1em">
+                            <label class="emby-checkbox-label"><input is="emby-checkbox" id="WaitForViewers" type="checkbox" checked><span>Wait while someone is watching</span></label>
+                        </div>
+                        <div class="checkboxContainer checkboxContainer-withDescription">
+                            <label class="emby-checkbox-label"><input is="emby-checkbox" id="Embedded" type="checkbox"><span>Also check subtitles inside the videos</span></label>
+                            <div class="fieldDescription checkboxFieldDescription">These are nearly always right, and Jellyfin has to read each whole video to get them out, so this is slow.</div>
+                        </div>
+                        <div class="checkboxContainer checkboxContainer-withDescription">
+                            <label class="emby-checkbox-label"><input is="emby-checkbox" id="Again" type="checkbox"><span>Check ones again that were checked before</span></label>
+                            <div class="fieldDescription checkboxFieldDescription">When off, only new and changed subtitles are checked.</div>
+                        </div>
+                        <p class="fieldDescription" style="margin-bottom:0">Subtitles that are less than a second off are left alone, and so are ones you matched by hand.<span id="OnlyLanguages"></span></p>
+                    </details>
+                </div>
+
+                <div class="stf-row" style="margin:1.8em 0 .6em">
+                    <div><h2 class="sectionTitle" style="margin:0">Couldn't be matched</h2></div>
+                    <button is="emby-button" type="button" id="ClearFailures" class="raised emby-button" hidden>Clear list</button>
+                </div>
+                <div id="Failures" class="stf-list"></div>
 
             <div id="Bench" class="stf-card" hidden>
                 <h3 id="BenchTitle"></h3>
@@ -84,7 +136,9 @@
                 </div>
             </div>
 
-            <h2 class="sectionTitle">Settings</h2>
+            </div>
+
+            <div id="PanelSettings" role="tabpanel" aria-labelledby="TabSettings" hidden>
             <form id="SubtitleTimingFixForm">
                 <div class="selectContainer">
                     <label class="selectLabel" for="Model">Speech model</label>
@@ -122,11 +176,29 @@
                     <label class="emby-checkbox-label"><input is="emby-checkbox" id="AlwaysInMenu" type="checkbox"><span>Always show the option in the ⋮ menu too</span></label>
                     <div class="fieldDescription checkboxFieldDescription">When off, a page with Jellyfin Enhanced's report button only has it there.</div>
                 </div>
+                <h2 class="sectionTitle">Checking many at once</h2>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label"><input is="emby-checkbox" id="CheckNew" type="checkbox"><span>Check new movies and episodes by themselves</span></label>
+                    <div class="fieldDescription checkboxFieldDescription">About two minutes after one is added, the subtitle files next to it are checked, and moved if they're a second or more off. Subtitle files that are added later are checked too.</div>
+                </div>
+                <div class="selectContainer">
+                    <label class="selectLabel" for="AddLanguage">Subtitle languages</label>
+                    <select is="emby-select" id="AddLanguage"></select>
+                    <div class="fieldDescription">Used for new videos, seasons, shows and everything. Without a choice, all languages are checked. A single subtitle that someone picks is always checked.</div>
+                    <div id="Languages" class="stf-row" style="justify-content:flex-start;margin-top:.8em"></div>
+                </div>
                 <button is="emby-button" type="submit" class="raised button-submit block emby-button stf-main"><span>Save settings</span></button>
             </form>
 
-            <h2 class="sectionTitle">Changed subtitles</h2>
-            <div id="Changes" class="stf-list"></div>
+            </div>
+
+            <div id="PanelHistory" role="tabpanel" aria-labelledby="TabHistory" hidden>
+                <p class="fieldDescription">Subtitles that were moved, the newest first. If one still isn't right, match it again by hand, or undo it to get the original back.</p>
+                <div id="Syncs" class="stf-list" style="margin-bottom:1.4em"></div>
+                <input id="HistorySearch" class="stf-text" type="search" placeholder="Search by name" aria-label="Search the history" autocomplete="off" style="margin-bottom:1em">
+                <div id="Changes" class="stf-list"></div>
+                <button is="emby-button" type="button" id="More" class="raised emby-button" style="margin:1em 0 0" hidden>Show more</button>
+            </div>
         </div>
     </div>
 
@@ -170,16 +242,46 @@
                 return parts.reduce(function (sum, p) { return sum * 60 + Number(p); }, 0);
             }
 
+            // --- tabs ---
+
+            var tabs = Array.from($('Tabs').children);
+            function openTab(tab) {
+                tabs.forEach(function (t) {
+                    var on = t === tab;
+                    t.setAttribute('aria-selected', String(on));
+                    t.tabIndex = on ? 0 : -1;
+                    $(t.getAttribute('aria-controls')).hidden = !on;
+                });
+                if (tab.id !== 'TabSync') $('Clip').pause();
+                if (tab.id === 'TabHistory') loadHistory(false);
+                tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            }
+            tabs.forEach(function (tab, i) {
+                tab.addEventListener('click', function () { openTab(tab); });
+                tab.addEventListener('keydown', function (e) {
+                    var step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+                    if (!step) return;
+                    e.preventDefault();
+                    // Jellyfin's own arrow-key navigation would move the focus once more.
+                    e.stopPropagation();
+                    var next = tabs[(i + step + tabs.length) % tabs.length];
+                    openTab(next);
+                    next.focus();
+                });
+            });
+
             // --- lists and state ---
 
             var timer = null;
+            var supported = true;
             function loadStatus() {
                 clearTimeout(timer);
                 if (!page.isConnected) return Promise.resolve();
                 return call('GET', 'Admin/Status').then(function (s) {
                     $('Unsupported').hidden = s.Supported;
+                    $('Many').hidden = !s.Supported;
+                    supported = s.Supported;
                     showFailures(s.Failures);
-                    showChanges(s.Changes);
                     var m = s.Model;
                     var loading = m.Progress !== null && m.Progress !== undefined;
                     $('ModelState').textContent = m.Ready ? 'The speech model is ready.'
@@ -199,8 +301,12 @@
             function showFailures(list) {
                 var box = $('Failures');
                 box.textContent = '';
-                if (!list.length) box.append(el('div', 'stf-card stf-small', 'Nothing is waiting.'));
-                list.forEach(function (f) {
+                $('Waiting').textContent = list.length;
+                $('Waiting').hidden = !list.length;
+                if (!list.length) box.append(el('div', 'stf-card stf-small', 'Nothing. Subtitles the plugin couldn\'t match are listed here, so you can match a line by hand.'));
+                $('ClearFailures').hidden = list.length < 2;
+                if (list.length > 100) box.append(el('div', 'stf-small', 'The newest 100 of ' + list.length + '.'));
+                list.slice(0, 100).forEach(function (f) {
                     var row = el('div', 'stf-card stf-row');
                     var text = el('div');
                     text.append(el('div', '', f.Title + ' · ' + f.TrackName), el('div', 'stf-small', f.Reason));
@@ -211,23 +317,119 @@
                 });
             }
 
-            function showChanges(list) {
-                var box = $('Changes');
+            $('ClearFailures').addEventListener('click', function () { call('POST', 'Admin/Failures/Clear', null, null).then(loadStatus); });
+
+            // --- history ---
+
+            var shown = 0;
+            var historyLoad = 0;
+            function loadHistory(more) {
+                var mine = ++historyLoad;
+                if (!more) shown = 0;
+                return call('GET', 'Admin/Changes?' + new URLSearchParams({ start: shown, search: $('HistorySearch').value })).then(function (r) {
+                    if (mine !== historyLoad) return;
+                    if (!more) $('Changes').textContent = '';
+                    showSyncs(r.Syncs);
+                    r.Changes.forEach(addChange);
+                    shown += r.Changes.length;
+                    if (!shown) $('Changes').append(el('div', 'stf-card stf-small', $('HistorySearch').value.trim() ? 'Nothing found.' : 'No subtitles have been changed yet.'));
+                    $('More').hidden = shown >= r.Total;
+                });
+            }
+            $('More').addEventListener('click', function () { loadHistory(true); });
+            var historyTyping = null;
+            $('HistorySearch').addEventListener('input', function () {
+                clearTimeout(historyTyping);
+                historyTyping = setTimeout(function () { loadHistory(false); }, 300);
+            });
+
+            function undo(path) {
+                Dashboard.showLoadingMsg();
+                return call('POST', path).then(function (r) { return r.Message; }, function (e) { return problem(e, 'This couldn\'t be undone.'); }).then(function (m) {
+                    Dashboard.hideLoadingMsg();
+                    Dashboard.alert(m);
+                    return loadHistory(false);
+                });
+            }
+
+            function showSyncs(list) {
+                var box = $('Syncs');
                 box.textContent = '';
-                if (!list.length) box.append(el('div', 'stf-card stf-small', 'No subtitles have been changed yet.'));
-                list.forEach(function (c) {
+                list.forEach(function (s) {
                     var row = el('div', 'stf-card stf-row');
                     var text = el('div');
-                    text.append(el('div', '', c.Title + ' · ' + c.TrackName),
-                        el('div', 'stf-small', c.Message + (c.ByHand ? ' Matched by hand.' : '') + ' ' + new Date(c.When).toLocaleString()));
-                    row.append(text, button('Match again by hand', function () { openVideo(c.ItemId, c.Path); }), button('Undo', function () {
-                        call('POST', 'Changes/' + c.Id + '/Undo').then(function (r) { Dashboard.alert(r.Message); }, function (e) {
-                            return problem(e, 'This couldn\'t be undone.').then(function (m) { Dashboard.alert(m); });
-                        }).then(loadStatus);
+                    text.append(el('div', '', 'Sync of ' + s.Name), el('div', 'stf-small', plural(s.Count, 'subtitle') + ' moved. ' + new Date(s.When).toLocaleString()));
+                    row.append(text, button('Undo all', function () {
+                        Dashboard.confirm('Put back the originals of ' + plural(s.Count, 'subtitle') + '?', 'Undo the sync of ' + s.Name, function (yes) { if (yes) undo('Admin/Syncs/' + s.Id + '/Undo'); });
                     }));
                     box.append(row);
                 });
             }
+
+            function addChange(c) {
+                var row = el('div', 'stf-card stf-row');
+                var text = el('div');
+                text.append(el('div', '', c.Title + ' · ' + c.TrackName),
+                    el('div', 'stf-small', c.Message + (c.ByHand ? ' Matched by hand.' : c.New ? ' Found by the check of new videos.' : '') + ' ' + new Date(c.When).toLocaleString()));
+                row.append(text, button('Match again by hand', function () { openVideo(c.ItemId, c.Path); }), button('Undo', function () { undo('Changes/' + c.Id + '/Undo'); }));
+                $('Changes').append(row);
+            }
+
+            // --- syncing many ---
+
+            function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
+            function counts(s) {
+                return [s.Moved + ' moved', s.OnTime + ' on time', s.NoMatch + ' couldn\'t be matched', s.Skipped ? s.Skipped + ' skipped' : '', s.Problems ? plural(s.Problems, 'problem') + ' (see Jellyfin\'s log)' : ''].filter(Boolean).join(', ') + '.';
+            }
+            function duration(s) {
+                return s < 90 ? 'about a minute' : s < 5400 ? 'about ' + Math.round(s / 60) + ' minutes' : s < 172800 ? 'about ' + Math.round(s / 3600) + ' hours' : 'about ' + Math.round(s / 86400) + ' days';
+            }
+
+            var syncTimer = null;
+            var running = false;
+            function loadSync() {
+                clearTimeout(syncTimer);
+                if (!page.isConnected) return Promise.resolve();
+                return call('GET', 'Admin/Sync').then(function (s) {
+                    var c = s.Current;
+                    var l = s.Last;
+                    if (running && !c) loadStatus();
+                    running = !!c || s.Waiting.length > 0;
+                    $('Progress').hidden = !running && !l;
+                    $('Stop').hidden = $('ProgressBar').hidden = !running;
+                    if (c) {
+                        $('ProgressName').textContent = 'Syncing ' + c.Name;
+                        $('ProgressText').textContent = c.Total ? c.Position + ' of ' + plural(c.Total, 'video') + (c.SecondsLeft ? ', ' + duration(c.SecondsLeft) + ' left' : '') : '';
+                        $('ProgressBar').value = c.Total ? c.Position / c.Total : 0;
+                        $('ProgressCounts').textContent = counts(c);
+                    } else if (l) {
+                        $('ProgressName').textContent = (l.Stopped ? 'Stopped: ' : 'Finished: ') + l.Name;
+                        $('ProgressText').textContent = !l.Total && !l.Stopped ? 'There are no videos here.'
+                            : (l.Stopped ? l.Position + ' of ' : '') + plural(l.Total, 'video') + ', ' + new Date(l.Finished).toLocaleString();
+                        $('ProgressCounts').textContent = counts(l);
+                    }
+                    $('ProgressDoing').textContent = c && c.Doing ? c.Doing : '';
+                    $('NewState').textContent = s.NewDoing ? 'Checking a new video: ' + s.NewDoing : s.New ? plural(s.New, 'new video') + ' waiting to be checked.' : '';
+                    $('ProgressNext').textContent = s.Waiting.length ? 'Next: ' + s.Waiting.join(', ') : '';
+                    if (!running && (s.New || s.NewDoing)) syncTimer = setTimeout(loadSync, 10000);
+                    if (running) syncTimer = setTimeout(loadSync, 2000);
+                }, function () { syncTimer = setTimeout(loadSync, 10000); });
+            }
+
+            function startSync(itemId) {
+                var body = { All: !itemId, Embedded: $('Embedded').checked, Again: $('Again').checked, Wait: $('WaitForViewers').checked };
+                if (itemId) body.ItemId = itemId;
+                call('POST', 'Admin/Sync', body, null).then(function () {
+                    $('PanelSync').scrollIntoView({ block: 'center' });
+                    page.scrollTop = 0;
+                    window.scrollTo(0, 0);
+                    return loadSync();
+                }, function (e) { return problem(e, 'This couldn\'t be started.').then(function (m) { Dashboard.alert(m); }); });
+            }
+            $('SyncAll').addEventListener('click', function () {
+                Dashboard.confirm('Every movie and episode is checked, one at a time. Subtitles that are a second or more off are moved. You can stop at any time, and undo it all in the History tab.', 'Sync everything', function (yes) { if (yes) startSync(null); });
+            });
+            $('Stop').addEventListener('click', function () { call('POST', 'Admin/Sync/Stop', null, null).then(function () { setTimeout(loadSync, 300); }); });
 
             // --- finding a video ---
 
@@ -241,8 +443,12 @@
                 var text = $('Search').value.trim();
                 var mine = ++searching;
                 if (text.length < 2) { $('Hits').textContent = ''; return; }
-                ApiClient.getItems(ApiClient.getCurrentUserId(), { SearchTerm: text, IncludeItemTypes: 'Episode,Movie,Series', Recursive: true, Limit: 15 }).then(function (r) {
-                    if (mine === searching) showHits(r.Items);
+                // Shows and movies on their own, or a show's many episodes could push the show itself out of the list.
+                function find(types, limit) {
+                    return ApiClient.getItems(ApiClient.getCurrentUserId(), { SearchTerm: text, IncludeItemTypes: types, Recursive: true, Limit: limit });
+                }
+                Promise.all([find('Series', 5), find('Movie', 8), find('Episode', 12)]).then(function (r) {
+                    if (mine === searching) showHits([].concat(r[0].Items, r[1].Items, r[2].Items));
                 });
             }
             function showHits(items) {
@@ -251,14 +457,56 @@
                 if (!items.length) box.append(el('div', 'stf-small', 'Nothing found.'));
                 items.forEach(function (i) {
                     var row = el('div', 'stf-row');
-                    var name = i.Type === 'Episode' ? i.SeriesName + ' S' + i.ParentIndexNumber + ' E' + i.IndexNumber + ' · ' + i.Name : i.Name + (i.ProductionYear ? ' (' + i.ProductionYear + ')' : '');
-                    row.append(el('div', '', name), i.Type === 'Series'
-                        ? button('Show episodes', function () {
-                            ApiClient.getJSON(ApiClient.getUrl('Shows/' + i.Id + '/Episodes', { userId: ApiClient.getCurrentUserId() })).then(function (r) { showHits(r.Items); });
-                        })
-                        : button('Choose', function () { openVideo(i.Id, null); }));
+                    var name = i.Type === 'Episode' ? i.SeriesName + ' S' + i.ParentIndexNumber + ' E' + i.IndexNumber + ' · ' + i.Name : i.Name + (i.ProductionYear && i.Type !== 'Season' ? ' (' + i.ProductionYear + ')' : '');
+                    row.append(el('div', '', name));
+                    if (i.Type === 'Series') {
+                        if (supported) row.append(button('Sync all episodes', function () { startSync(i.Id); }, true));
+                        row.append(button('Seasons', function () { drill('Shows/' + i.Id + '/Seasons', {}); }));
+                    } else if (i.Type === 'Season') {
+                        if (supported) row.append(button('Sync season', function () { startSync(i.Id); }, true));
+                        row.append(button('Episodes', function () { drill('Shows/' + i.SeriesId + '/Episodes', { seasonId: i.Id }); }));
+                    } else {
+                        if (supported) row.append(button('Sync', function () { showTracks(i.Id, row); }, true));
+                        row.append(button('Match by hand', function () { openVideo(i.Id, null); }));
+                    }
                     box.append(row);
                 });
+            }
+            function drill(path, query) {
+                var mine = ++searching;
+                query.userId = ApiClient.getCurrentUserId();
+                ApiClient.getJSON(ApiClient.getUrl(path, query)).then(function (r) { if (mine === searching) showHits(r.Items); });
+            }
+
+            // One episode or movie: do it now and say how it went. With several subtitles, ask which.
+            function showTracks(itemId, row) {
+                var old = row.querySelector('.stf-tracks');
+                if (old) old.remove();
+                var box = el('div', 'stf-tracks');
+                box.setAttribute('role', 'status');
+                row.append(box);
+                call('GET', 'Items/' + itemId + '/Tracks').then(function (r) {
+                    if (!r.Tracks.length) { box.textContent = 'This video has no subtitles that can be moved.'; return; }
+                    if (r.Tracks.length === 1) { fix(itemId, r.Tracks[0], box); return; }
+                    r.Tracks.forEach(function (t) {
+                        var line = el('div', 'stf-row');
+                        var result = el('div', 'stf-small');
+                        var text = el('div');
+                        text.append(t.Name, result);
+                        line.append(text, button('Sync', function () { fix(itemId, t, result); }));
+                        box.append(line);
+                    });
+                }, function () { box.textContent = 'This video couldn\'t be opened.'; });
+            }
+            function fix(itemId, track, box) {
+                box.textContent = 'Starting…';
+                function follow(job) {
+                    box.textContent = job.Message;
+                    if (job.State === 'done' || job.State === 'failed') return loadStatus();
+                    if (!page.isConnected) return null;
+                    return new Promise(function (go) { setTimeout(go, 1000); }).then(function () { return call('GET', 'Jobs/' + job.Id); }).then(follow);
+                }
+                call('POST', 'Items/' + itemId + '/Fix', { Id: track.Id }).then(follow).catch(function () { box.textContent = 'This couldn\'t be done. Try again.'; });
             }
 
             // --- matching by hand ---
@@ -270,6 +518,7 @@
             function openVideo(itemId, file) {
                 var mine = ++opening;
                 close();
+                openTab($('TabSync'));
                 $('Bench').hidden = false;
                 $('BenchBody').hidden = true;
                 $('BenchTitle').textContent = 'Match by hand';
@@ -482,17 +731,65 @@
             });
             $('RetryGpu').addEventListener('click', function () { call('POST', 'Admin/Gpu/Reset', null, null).then(loadStatus); });
 
+            // --- languages ---
+
+            var languages = [];
+            var names = { und: 'Subtitles without a language' };
+            var cultures = null;
+            function loadLanguages() {
+                cultures = cultures || ApiClient.getJSON(ApiClient.getUrl('Localization/Cultures')).then(function (list) {
+                    list.forEach(function (c) {
+                        var code = c.TwoLetterISOLanguageName;
+                        var name = c.DisplayName.split(/[;,(]/)[0].trim();
+                        if (!code || code.length !== 2 || code === 'ze' || code === 'nb' || names[code]) return; // nb counts as no
+                        names[code] = Object.keys(names).some(function (k) { return names[k] === name; }) ? c.DisplayName : name;
+                    });
+                }).catch(function () { cultures = null; });
+                return cultures;
+            }
+            function showLanguages() {
+                var select = $('AddLanguage');
+                var box = $('Languages');
+                select.textContent = '';
+                box.textContent = '';
+                select.append(new Option(languages.length ? 'Add another language…' : 'All languages (pick one to limit it)', ''));
+                Object.keys(names).filter(function (c) { return languages.indexOf(c) < 0; })
+                    .sort(function (a, b) { return a === 'und' ? -1 : b === 'und' ? 1 : names[a].localeCompare(names[b]); })
+                    .forEach(function (c) { select.append(new Option(names[c], c)); });
+                languages.forEach(function (c) {
+                    var name = names[c] || c;
+                    var chip = button(name + ' ✕', function () {
+                        languages = languages.filter(function (l) { return l !== c; });
+                        showLanguages();
+                        select.focus();
+                    });
+                    chip.setAttribute('aria-label', 'Remove ' + name);
+                    box.append(chip);
+                });
+            }
+            function showOnly() {
+                $('OnlyLanguages').textContent = languages.length ? ' Only checks: ' + languages.map(function (c) { return names[c] || c; }).join(', ') + ' (see Settings).' : '';
+            }
+            $('AddLanguage').addEventListener('change', function () {
+                if (this.value) { languages.push(this.value); showLanguages(); }
+            });
+
             page.addEventListener('pageshow', function () {
                 Dashboard.showLoadingMsg();
-                Promise.all([ApiClient.getPluginConfiguration(ID).then(function (c) {
+                Promise.all([Promise.all([ApiClient.getPluginConfiguration(ID), loadLanguages()]).then(function (r) {
+                    var c = r[0];
+                    $('CheckNew').checked = c.CheckNew;
+                    languages = (c.Languages || []).slice();
+                    showLanguages();
+                    showOnly();
                     $('Model').value = c.Model;
                     $('Processor').value = c.Processor;
                     $('Threads').value = c.Threads;
                     $('AdminsOnly').checked = c.AdminsOnly;
                     $('AlwaysInMenu').checked = c.AlwaysInMenu;
-                }), loadStatus()]).then(Dashboard.hideLoadingMsg, Dashboard.hideLoadingMsg);
+                }), loadStatus(), loadSync()]).then(Dashboard.hideLoadingMsg, Dashboard.hideLoadingMsg);
             });
-            page.addEventListener('pagehide', function () { clearTimeout(timer); opening++; close(); });
+            page.addEventListener('pagehide', function () { clearTimeout(timer); clearTimeout(syncTimer); opening++; close(); });
 
             $('SubtitleTimingFixForm').addEventListener('submit', function (e) {
                 e.preventDefault();
@@ -502,9 +799,11 @@
                     c.Processor = $('Processor').value;
                     c.Threads = Math.max(0, Math.min(64, parseInt($('Threads').value, 10) || 0));
                     c.AdminsOnly = $('AdminsOnly').checked;
+                    c.CheckNew = $('CheckNew').checked;
+                    c.Languages = languages;
                     c.AlwaysInMenu = $('AlwaysInMenu').checked;
                     return ApiClient.updatePluginConfiguration(ID, c);
-                }).then(function (r) { Dashboard.processPluginConfigurationUpdateResult(r); return loadStatus(); });
+                }).then(function (r) { Dashboard.processPluginConfigurationUpdateResult(r); showOnly(); return loadStatus(); });
                 return false;
             });
         })();

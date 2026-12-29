@@ -2,7 +2,8 @@
 
 A Jellyfin plugin that moves subtitles that are too early or too late to the right time. Someone picks **Fix the timing** for an episode or movie; the plugin listens to a small part of the audio, finds the same moment in the subtitles, and moves the whole file by the difference.
 
-- **Only when asked.** Nothing runs in the background or during library scans.
+- **Only when asked.** Nothing runs by itself, unless you turn on the check of new movies and episodes.
+- **One or many.** Administrators can also sync a season, a whole show or everything at once.
 - **Where people find it.** With [Jellyfin Enhanced](https://github.com/n00bcodr/Jellyfin-Enhanced), it's in the **Report issue** window, under **Subtitles**. Where that isn't offered, it's in the ⋮ menu of an episode or movie.
 - **Little work for the server.** It listens to about half a minute near the start and another near the end instead of the whole video, one video at a time.
 - **Different languages.** If the audio and the subtitles are in the same language, it recognizes the words. If they aren't, it compares when people talk with when lines appear.
@@ -36,9 +37,30 @@ Jellyfin must be allowed to write in the folder where the subtitles are.
 
 Start the video again after a fix; a player that is already open keeps the old times.
 
+## Sync a season, a show or everything
+
+**Dashboard → Subtitle Timing Fix** has three tabs: **Sync now**, **Settings** and **History**.
+
+In **Sync now**, search for a show and press **Sync all episodes**, or **Seasons** to pick one season or episode. **Sync everything** checks every movie and episode.
+
+- Subtitles are checked one at a time. The tab shows how far it is, and **Stop** ends it. After a restart of Jellyfin it carries on where it was.
+- It waits while someone is watching (you can turn that off), and fixes that people ask for are done in between.
+- Nobody looks at each result, so it's more careful than a single fix: subtitles that are less than a second off are left alone, and so are ones you matched by hand and forced subtitles.
+- Subtitles inside the videos are skipped unless you tick the option. They're nearly always right, and getting them out means reading each whole video.
+- The next sync only checks subtitles that are new or changed, unless you tick **Check ones again that were checked before**.
+- **History** lists everything that was moved. **Undo all** puts back the originals of a whole sync.
+
+### New movies and episodes
+
+Turn on **Settings → Check new movies and episodes by themselves** to check each one about two minutes after it's added. Subtitle files that are added later, for example by a subtitle downloader, are checked too. New videos go before the rest of a running sync and don't wait for people who are watching.
+
+### Only some languages
+
+Under **Settings → Subtitle languages** you can limit new videos, seasons, shows and **Sync everything** to the languages you pick. A single subtitle that someone picks is always checked.
+
 ## Match by hand
 
-**Dashboard → Subtitle Timing Fix** lists what the plugin couldn't match. You can also pick any other video, or press **Match again by hand** on a subtitle it already changed.
+The **Sync now** tab also lists what the plugin couldn't match, with **Match by hand**. You can search for any other video there too, and **History** has **Match again by hand** for subtitles that were moved.
 
 1. Press play and listen for a sentence that's in the list.
 2. Press **Said now** next to that line at the moment it starts.
@@ -55,6 +77,8 @@ If the lines are right at the start but wrong near the end, mark a second line n
 | Processor threads | 0 uses half of them, at most 4. |
 | Only administrators can fix subtitles | Off by default: everyone can fix the subtitles of videos they can see, and a fix counts for everyone. |
 | Always show the option in the ⋮ menu too | Also when the report window offers it. |
+| Check new movies and episodes by themselves | Off by default. See [New movies and episodes](#new-movies-and-episodes). |
+| Subtitle languages | All by default. See [Only some languages](#only-some-languages). |
 
 Audio is processed on the server and never sent anywhere.
 

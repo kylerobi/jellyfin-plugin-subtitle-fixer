@@ -10,14 +10,18 @@ namespace Jellyfin.Plugin.SubtitleTimingFix.Timing;
 public sealed record Alignment(double Scale, double Offset, bool ByWords, double SecondsHeard);
 
 /// <summary>The subtitles couldn't be matched to the audio. The message is shown to the user.</summary>
-public sealed class NoMatchException(string message) : Exception(message);
+public class NoMatchException(string message) : Exception(message);
+
+/// <summary>There is too little text to match, by the plugin or by hand.</summary>
+public sealed class TooFewLinesException() : NoMatchException("These subtitles have too few spoken lines to match.");
 
 /// <summary>What the aligner needs to know about a video.</summary>
 /// <param name="Duration">Length in seconds, or 0 if unknown.</param>
 /// <param name="SpeechLanguage">Two-letter code for the audio, or "auto".</param>
 /// <param name="CompareWords">Whether the subtitles may be in the language that is spoken.</param>
 /// <param name="ReadAudio">Reads 16 kHz samples: start and length in seconds.</param>
-public sealed record AlignRequest(double Duration, string SpeechLanguage, bool CompareWords, Func<double, double, CancellationToken, Task<float[]>> ReadAudio);
+/// <param name="Many">One of many that nobody looks at: try the speech pattern first, which is several times faster, and only trust it when it's the same all through the video.</param>
+public sealed record AlignRequest(double Duration, string SpeechLanguage, bool CompareWords, Func<double, double, CancellationToken, Task<float[]>> ReadAudio, bool Many = false);
 
 /// <summary>
 /// Works out how far off subtitles are while listening to as little audio as possible: a sentence near the start, another
@@ -43,7 +47,24 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
         var spoken = cues.Where(c => c.Spoken).ToList();
         if (spoken.Count < 5)
         {
-            throw new NoMatchException("These subtitles have too few spoken lines to match.");
+            throw new TooFewLinesException();
+        }
+
+        if (request.Many)
+        {
+            try
+            {
+                return await BySpeechAsync(spoken, request, cancellationToken).ConfigureAwait(false);
+            }
+            catch (NoMatchException) when (request.CompareWords && engine.CanRead)
+            {
+                if (await ByWordsAsync(spoken, request, cancellationToken).ConfigureAwait(false) is { } found)
+                {
+                    return found;
+                }
+
+                throw;
+            }
         }
 
         if (request.CompareWords && engine.CanRead)
@@ -190,7 +211,7 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
 
             var fit = SpeechTimer.Fit(parts, cues, 120);
             log?.Invoke(FormattableString.Invariant($"Speech pattern over {parts.Count} parts: x{fit.Scale:0.#####} {fit.Offset:+0.00;-0.00} s, score {fit.Score:0.00}, lead {fit.Lead:0.0}, {fit.Agreeing} agree, {fit.Lines} lines"));
-            if (IsClear(fit, parts.Count))
+            if (IsClear(fit, parts.Count) && (!request.Many || fit.Agreeing >= Math.Ceiling(parts.Count * 0.75)))
             {
                 return new Alignment(fit.Scale, fit.Offset, false, _heard);
             }

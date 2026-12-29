@@ -29,6 +29,22 @@ public sealed class FixJob
     public DateTime Finished { get; set; } = DateTime.MaxValue;
 }
 
+/// <summary>How checking one track of many ended.</summary>
+public enum FixOutcome
+{
+    /// <summary>It was off and has been moved.</summary>
+    Moved,
+
+    /// <summary>It was fine.</summary>
+    OnTime,
+
+    /// <summary>It couldn't be matched and was left alone.</summary>
+    NoMatch,
+
+    /// <summary>Something couldn't be read or written.</summary>
+    Problem
+}
+
 /// <summary>Fixes one track at a time, so listening never takes more than its share of the server.</summary>
 public sealed class FixQueue(
     SubtitleStore store,
@@ -135,23 +151,13 @@ public sealed class FixQueue(
             throw new PlatformNotSupportedException("This plugin can only listen to audio when Jellyfin runs on Linux (x64 or arm64). An administrator can still move the subtitles by hand.");
         }
 
-        var original = await store.ReadAsync(track, cancellationToken).ConfigureAwait(false);
-        var cues = SubtitleDocument.Parse(original).Cues;
-        var voice = PickAudio(track) ?? throw new NoMatchException("This video has no audio.");
-        var spoken = Code(voice.Language);
-        var written = Code(track.Stream.Language);
-        var words = spoken is null || written is null || spoken == written;
+        var (original, cues, request) = await PrepareAsync(track, false, cancellationToken).ConfigureAwait(false);
 
         // The first time, the speech model still has to come from the internet, which can take long. Try without it meanwhile.
-        var download = words ? models.Start(ModelStore.Chosen) : null;
+        var download = request.CompareWords ? models.Start(ModelStore.Chosen) : null;
         var model = download is { IsCompletedSuccessfully: true } ? await download.ConfigureAwait(false) : null;
 
         job.Message = "Listening to the audio…";
-        var request = new AlignRequest(
-            (track.Source.RunTimeTicks ?? 0) / (double)TimeSpan.TicksPerSecond,
-            spoken ?? "auto",
-            words,
-            (start, length, token) => audio.SamplesAsync(track.Source.Path, track.IndexInFile(voice), start, length, token));
         Alignment alignment;
         try
         {
@@ -180,6 +186,7 @@ public sealed class FixQueue(
         if (alignment.Scale == 1 && Math.Abs(alignment.Offset) < 0.15)
         {
             job.Message = "These subtitles are already on time, so nothing was changed.";
+            store.RemoveFailure(track.Key);
         }
         else
         {
@@ -192,6 +199,82 @@ public sealed class FixQueue(
         {
             _ = Task.Run(() => CompareAsync(request, cues, model, lifetime.ApplicationStopping), CancellationToken.None);
         }
+    }
+
+    /// <summary>Checks one of many tracks, and moves it if it's off by enough to notice.</summary>
+    public async Task<FixOutcome> CheckAsync(Track track, SyncRequest sync, CancellationToken cancellationToken)
+    {
+        await _one.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!SpeechEngine.Supported)
+            {
+                return FixOutcome.Problem;
+            }
+
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            limit.CancelAfter(TimeSpan.FromMinutes(20));
+            var (original, cues, request) = await PrepareAsync(track, true, limit.Token).ConfigureAwait(false);
+            var path = ModelStore.PathOf(ModelStore.Chosen);
+            var model = request.CompareWords && File.Exists(path) ? path : null;
+            var alignment = await AlignAsync(cues, request, model, limit.Token).ConfigureAwait(false);
+            if (model is not null && gpu.ShouldCompare())
+            {
+                _ = Task.Run(() => CompareAsync(request, cues, model, lifetime.ApplicationStopping), CancellationToken.None);
+            }
+
+            // The biggest difference anywhere in the video, because another speed can be right in one place.
+            var most = Math.Max(Math.Abs(Off(alignment, cues[0].Start)), Math.Abs(Off(alignment, cues[^1].Start)));
+            if (most < BulkSync.Least)
+            {
+                store.RemoveFailure(track.Key);
+                return FixOutcome.OnTime;
+            }
+
+            await store.SaveAsync(track, original, alignment, false, sync.UserId, limit.Token, sync).ConfigureAwait(false);
+            return FixOutcome.Moved;
+        }
+        catch (TooFewLinesException)
+        {
+            return FixOutcome.NoMatch; // signs or a few words; nothing to do by hand either
+        }
+        catch (NoMatchException ex)
+        {
+            logger.LogInformation("No match for {Title} ({Track}): {Reason}", track.Title, track.Name, ex.Message);
+            store.AddFailure(track, ex.Message);
+            return FixOutcome.NoMatch;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Couldn't check the subtitles of {Title} ({Track})", track.Title, track.Name);
+            return FixOutcome.Problem;
+        }
+        finally
+        {
+            _one.Release();
+        }
+    }
+
+    private static double Off(Alignment alignment, double time) => (time * alignment.Scale) + alignment.Offset - time;
+
+    private async Task<(byte[] Original, IReadOnlyList<Cue> Cues, AlignRequest Request)> PrepareAsync(Track track, bool many, CancellationToken cancellationToken)
+    {
+        var original = await store.ReadAsync(track, cancellationToken).ConfigureAwait(false);
+        var cues = SubtitleDocument.Parse(original).Cues;
+        var voice = PickAudio(track) ?? throw new NoMatchException("This video has no audio.");
+        var spoken = Code(voice.Language);
+        var written = Code(track.Stream.Language);
+        var request = new AlignRequest(
+            (track.Source.RunTimeTicks ?? 0) / (double)TimeSpan.TicksPerSecond,
+            spoken ?? "auto",
+            spoken is null || written is null || spoken == written,
+            (start, length, token) => audio.SamplesAsync(track.Source.Path, track.IndexInFile(voice), start, length, token),
+            many);
+        return (original, cues, request);
     }
 
     private async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, string? model, CancellationToken cancellationToken)
@@ -356,6 +439,13 @@ public sealed class FixQueue(
 
         var code = (languages.FindLanguageInfo(language)?.TwoLetterISOLanguageName ?? language).ToLowerInvariant().Split('-', '_')[0];
         return code switch { "nb" or "nob" => "no", "iw" => "he", "fil" => "tl", "yue" or "cmn" => "zh", _ => code };
+    }
+
+    /// <summary>Whether the administrator wants subtitles in this language checked when nobody picked them.</summary>
+    public bool IsWanted(Track track)
+    {
+        var wanted = Plugin.Instance?.Configuration.Languages;
+        return wanted is null or [] || wanted.Any(w => Code(w) == Code(track.Stream.Language));
     }
 
     public static string Describe(Change change)

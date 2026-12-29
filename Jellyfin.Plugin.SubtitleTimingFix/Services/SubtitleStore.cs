@@ -39,7 +39,7 @@ public sealed record Track(Video Item, MediaSourceInfo Source, MediaStream Strea
 /// <summary>A subtitle file this plugin changed.</summary>
 public sealed record Change(
     Guid Id, Guid ItemId, string Title, string TrackName, string Path, bool Created, string? LinkTarget, string Written,
-    double Scale, double Offset, bool ByWords, bool ByHand, Guid UserId, DateTime When);
+    double Scale, double Offset, bool ByWords, bool ByHand, Guid UserId, DateTime When, Guid? SyncId = null, string? SyncName = null);
 
 /// <summary>A track that couldn't be matched, for an administrator to do by hand.</summary>
 public sealed record Failure(string Key, Guid ItemId, string Title, string TrackName, string Reason, DateTime When);
@@ -55,6 +55,7 @@ public sealed class SubtitleStore(
     ILogger<SubtitleStore> logger)
 {
     private const int Kept = 1000;
+    private const int KeptChanges = 10000; // syncing everything can change thousands
     private readonly Lock _lock = new();
     private State? _state;
 
@@ -77,6 +78,9 @@ public sealed class SubtitleStore(
             .Where(s => s.Protocol == MediaProtocol.File && !string.IsNullOrEmpty(s.Path))
             .SelectMany(s => s.MediaStreams.Where(m => m.Type == MediaStreamType.Subtitle && CanMove(m)).Select(m => new Track(video, s, m)))
             .ToList();
+
+    /// <summary>Whether Jellyfin has looked inside the file yet.</summary>
+    public bool IsRead(Video video) => sources.GetStaticMediaSources(video, false).Any(s => s.MediaStreams.Any(m => m.Type is MediaStreamType.Video or MediaStreamType.Audio));
 
     public Track? FindTrack(Video video, string id) => Tracks(video).FirstOrDefault(t => t.Id == id);
 
@@ -110,7 +114,7 @@ public sealed class SubtitleStore(
     private static string Extension(MediaStream stream) => stream.Codec?.ToLowerInvariant() is "ass" or "ssa" ? "ass" : "srt";
 
     /// <summary>Writes the moved subtitles. An external file is replaced; embedded ones get a new file, since the video isn't touched.</summary>
-    public async Task<Change> SaveAsync(Track track, byte[] original, Alignment alignment, bool byHand, Guid userId, CancellationToken cancellationToken)
+    public async Task<Change> SaveAsync(Track track, byte[] original, Alignment alignment, bool byHand, Guid userId, CancellationToken cancellationToken, SyncRequest? sync = null)
     {
         var moved = SubtitleDocument.Parse(original).Retime(alignment.Scale, alignment.Offset);
         var path = track.Stream.IsExternal ? track.Stream.Path : NewFilePath(track);
@@ -125,7 +129,7 @@ public sealed class SubtitleStore(
         }
 
         var change = new Change(
-            id, track.Item.Id, track.Title, track.Name, path, created, link, Hash(moved), alignment.Scale, alignment.Offset, alignment.ByWords, byHand, userId, DateTime.UtcNow);
+            id, track.Item.Id, track.Title, track.Name, path, created, link, Hash(moved), alignment.Scale, alignment.Offset, alignment.ByWords, byHand, userId, DateTime.UtcNow, sync is null || sync.Id == Guid.Empty ? null : sync.Id, sync?.Name);
         try
         {
             Replace(path, moved);
@@ -142,7 +146,7 @@ public sealed class SubtitleStore(
             var state = Load();
             state.Changes.Add(change);
             state.Failures.RemoveAll(f => f.Key == track.Key);
-            while (state.Changes.Count > Kept)
+            while (state.Changes.Count > KeptChanges)
             {
                 File.Delete(BackupPath(state.Changes[0].Id));
                 state.Changes.RemoveAt(0);
@@ -151,10 +155,14 @@ public sealed class SubtitleStore(
             Save(state);
         }
 
+        Written?.Invoke(path);
         Refresh(track.Item);
         logger.LogInformation("Moved subtitles of {Title} ({Track}) by {Offset:0.00} s, speed x{Scale:0.#####}: {Path}", track.Title, track.Name, alignment.Offset, alignment.Scale, path);
         return change;
     }
+
+    /// <summary>Raised with the path of a subtitle file that this plugin wrote or put back.</summary>
+    public event Action<string>? Written;
 
     /// <summary>Puts the original back. Returns why not, or null when it worked.</summary>
     public string? Undo(Change change)
@@ -211,6 +219,11 @@ public sealed class SubtitleStore(
             Refresh(item);
         }
 
+        if (File.Exists(change.Path))
+        {
+            Written?.Invoke(change.Path);
+        }
+
         logger.LogInformation("Put back the original subtitles of {Title}: {Path}", change.Title, change.Path);
         return null;
     }
@@ -220,6 +233,22 @@ public sealed class SubtitleStore(
         lock (_lock)
         {
             return Load().Changes.AsEnumerable().Reverse().ToList();
+        }
+    }
+
+    /// <summary>Whether an administrator matched these subtitles by hand, which nothing automatic may overrule.</summary>
+    public bool IsByHand(Track track)
+    {
+        lock (_lock)
+        {
+            var changes = Load().Changes;
+            if (!changes.Any(c => c.ByHand && c.ItemId == track.Item.Id))
+            {
+                return false;
+            }
+
+            var path = track.Stream.IsExternal ? track.Stream.Path : NewFilePath(track);
+            return changes.LastOrDefault(c => c.Path == path)?.ByHand == true;
         }
     }
 
@@ -247,13 +276,25 @@ public sealed class SubtitleStore(
         }
     }
 
+    public void ClearFailures()
+    {
+        lock (_lock)
+        {
+            var state = Load();
+            state.Failures.Clear();
+            Save(state);
+        }
+    }
+
     public void RemoveFailure(string key)
     {
         lock (_lock)
         {
             var state = Load();
-            state.Failures.RemoveAll(f => f.Key == key);
-            Save(state);
+            if (state.Failures.RemoveAll(f => f.Key == key) > 0)
+            {
+                Save(state);
+            }
         }
     }
 
