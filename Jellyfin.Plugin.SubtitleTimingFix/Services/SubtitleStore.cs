@@ -29,6 +29,9 @@ public sealed record Track(Video Item, MediaSourceInfo Source, MediaStream Strea
     /// <summary>Gets the same without the file's path, for people who aren't administrators.</summary>
     public string Id => IdOf(Key);
 
+    /// <summary>Gets what is worked on: a subtitle file, which several versions of a video can share, or one track inside a video.</summary>
+    public string File => Stream.IsExternal ? Stream.Path : $"{Source.Path}#{IndexInFile(Stream)}";
+
     /// <summary>The id of the track that a change to this one ends up in: itself, or a new file for subtitles inside the video.</summary>
     public string IdAfter(Change change) => IdOf($"{Item.Id:N}/{Source.Id}/{change.Path}");
 
@@ -62,12 +65,13 @@ public sealed class SubtitleStore(
     ILogger<SubtitleStore> logger)
 {
     private const int Kept = 1000;
-    private const int KeptChanges = 10000; // syncing everything can change thousands
+    private const int KeptChanges = 2000;
     private readonly Lock _lock = new();
     private readonly SemaphoreSlim _refresh = new(1, 1);
     private State? _state;
 
-    private sealed record State(List<Change> Changes, List<Failure> Failures);
+    /// <param name="ByHand">Files matched by hand whose change is too old to be kept. They still may not be overruled.</param>
+    private sealed record State(List<Change> Changes, List<Failure> Failures, HashSet<string>? ByHand = null);
 
     private static string StatePath => Path.Combine(Plugin.DataFolder, "history.json");
 
@@ -102,6 +106,9 @@ public sealed class SubtitleStore(
         return stream.IsTextSubtitleStream && stream.Codec?.ToLowerInvariant() is not ("dvb_teletext" or "eia_608" or "eia_708");
     }
 
+    /// <summary>The file that a fix of this track writes.</summary>
+    public string Target(Track track) => track.Stream.IsExternal ? track.Stream.Path : NewFilePath(track);
+
     /// <summary>The subtitles as a file. Embedded ones are taken out of the video.</summary>
     public Task<byte[]> ReadAsync(Track track, CancellationToken cancellationToken)
         => track.Stream.IsExternal
@@ -120,7 +127,7 @@ public sealed class SubtitleStore(
     {
         var document = SubtitleDocument.Parse(original);
         var moved = document.Retime(alignment.Apply);
-        var path = track.Stream.IsExternal ? track.Stream.Path : NewFilePath(track);
+        var path = Target(track);
         var id = Guid.NewGuid();
         var created = !File.Exists(path);
         string? link = null;
@@ -149,13 +156,9 @@ public sealed class SubtitleStore(
         {
             var state = Load();
             state.Changes.Add(change);
+            state.ByHand!.Remove(path);
             state.Failures.RemoveAll(f => f.Key == track.Key);
-            while (state.Changes.Count > KeptChanges)
-            {
-                File.Delete(BackupPath(state.Changes[0].Id));
-                state.Changes.RemoveAt(0);
-            }
-
+            Forget(state);
             Save(state);
         }
 
@@ -176,7 +179,7 @@ public sealed class SubtitleStore(
             var state = Load();
             if (!state.Changes.Any(c => c.Id == change.Id))
             {
-                return "This change was already undone.";
+                return "This change was already undone, or it's too old to be undone.";
             }
 
             if (state.Changes.Last(c => c.Path == change.Path).Id != change.Id)
@@ -232,6 +235,61 @@ public sealed class SubtitleStore(
         return null;
     }
 
+    /// <summary>Forgets fixes that are older than the settings say, with their originals. The subtitles stay as they are.</summary>
+    public void Forget()
+    {
+        lock (_lock)
+        {
+            var state = Load();
+            if (Forget(state))
+            {
+                Save(state);
+            }
+        }
+    }
+
+    private bool Forget(State state)
+    {
+        var days = Plugin.Instance?.Configuration.KeepDays ?? 0;
+        var oldest = days > 0 ? DateTime.UtcNow.AddDays(-Math.Min(days, 36500)) : DateTime.MinValue;
+        var most = state.Changes.Count - KeptChanges;
+        var old = state.Changes.Where((c, i) => i < most || c.When < oldest).ToList();
+        if (old.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var change in old)
+        {
+            try
+            {
+                File.Delete(BackupPath(change.Id));
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                logger.LogWarning(ex, "Couldn't delete the original of {Path}", change.Path);
+            }
+        }
+
+        var gone = old.Select(c => c.Id).ToHashSet();
+        state.Changes.RemoveAll(c => gone.Contains(c.Id));
+        var kept = state.Changes.Select(c => c.Path).ToHashSet(StringComparer.Ordinal);
+        foreach (var file in old.GroupBy(c => c.Path).Where(g => g.Last().ByHand && !kept.Contains(g.Key)))
+        {
+            state.ByHand!.Add(file.Key);
+        }
+
+        logger.LogInformation("Forgot {Count} old fixes and their originals", old.Count);
+        return true;
+    }
+
+    /// <summary>The space that the originals take, in bytes.</summary>
+    public long OriginalsSize()
+    {
+        var folder = new DirectoryInfo(Path.GetDirectoryName(BackupPath(Guid.Empty))!);
+        return folder.Exists ? folder.EnumerateFiles().Sum(f => f.Exists ? f.Length : 0) : 0;
+    }
+
     public IReadOnlyList<Change> Changes()
     {
         lock (_lock)
@@ -245,14 +303,14 @@ public sealed class SubtitleStore(
     {
         lock (_lock)
         {
-            var changes = Load().Changes;
-            if (!changes.Any(c => c.ByHand && c.ItemId == track.Item.Id))
+            var state = Load();
+            if (state.ByHand!.Count == 0 && !state.Changes.Any(c => c.ByHand && c.ItemId == track.Item.Id))
             {
                 return false;
             }
 
-            var path = track.Stream.IsExternal ? track.Stream.Path : NewFilePath(track);
-            return changes.LastOrDefault(c => c.Path == path)?.ByHand == true;
+            var path = Target(track);
+            return state.Changes.LastOrDefault(c => c.Path == path)?.ByHand ?? state.ByHand.Contains(path);
         }
     }
 
@@ -416,7 +474,8 @@ public sealed class SubtitleStore(
             File.Copy(StatePath, StatePath + ".bad", true);
         }
 
-        return _state ??= new State(new(), new());
+        _state ??= new State(new(), new());
+        return _state = _state with { ByHand = _state.ByHand ?? new(StringComparer.Ordinal) };
     }
 
     private static void Save(State state)

@@ -48,7 +48,7 @@ public enum FixOutcome
     Problem
 }
 
-/// <summary>Fixes one track at a time, so listening never takes more than its share of the server.</summary>
+/// <summary>Fixes a few tracks at a time, as many as the settings allow, so listening never takes more than its share of the server.</summary>
 public sealed class FixQueue(
     SubtitleStore store,
     AudioReader audio,
@@ -59,15 +59,56 @@ public sealed class FixQueue(
     ILogger<FixQueue> logger)
 {
     private const int MostWaiting = 50;
+    private const int Most = 8;
     private readonly ConcurrentDictionary<Guid, FixJob> _jobs = new();
-    private readonly SemaphoreSlim _one = new(1, 1);
+    private Lanes? _made;
+    private int _comparing;
+    private (DateTime When, Specs Specs)? _specs;
+    private static readonly Lock First = new();
+    private readonly Lock _measure = new();
     private readonly Lock _lock = new();
 
     private static string LibraryFolder => Path.GetDirectoryName(typeof(Plugin).Assembly.Location)!;
 
-    private static int Threads => Plugin.Instance?.Configuration.Threads is > 0 and var chosen
-        ? Math.Min(chosen, Environment.ProcessorCount)
-        : Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+    private Lanes Turns => LazyInitializer.EnsureInitialized(ref _made, () => new Lanes(() => Together));
+
+    /// <summary>Gets how many subtitles may be worked on at the same time.</summary>
+    public int Together => Plugin.Instance?.Configuration.Together is > 0 and var chosen ? Math.Min(chosen, Most) : Automatic;
+
+    /// <summary>Gets the number that suits this server.</summary>
+    private int Automatic => Server().Choose(ModelStore.Chosen.Megabytes);
+
+    /// <summary>What the server has. Measured while nothing runs, because running ones use some of it themselves.</summary>
+    private Specs Server()
+    {
+        var idle = (_made?.Running ?? 0) == 0; // not inside the lock: the turns ask for this number inside theirs
+        lock (_measure)
+        {
+            if (_specs is not { } known || (idle && known.When < DateTime.UtcNow.AddSeconds(-30)))
+            {
+                _specs = known = (DateTime.UtcNow, Specs.Read());
+            }
+
+            return known.Specs;
+        }
+    }
+
+    /// <summary>What the settings page says about working on several at the same time.</summary>
+    public object TogetherInfo()
+    {
+        var server = Server();
+        return new { Now = Together, Automatic, server.Processors, server.FreeMegabytes };
+    }
+
+    /// <summary>The processor threads for one subtitle.</summary>
+    /// <param name="share">Whether to share them with the others that are worked on now. Not when a person is waiting for it.</param>
+    private int Threads(bool share)
+    {
+        var running = share ? Math.Max(1, Turns.Running) : 1;
+        return Plugin.Instance?.Configuration.Threads is > 0 and var chosen
+            ? Math.Max(1, Math.Min(chosen, Environment.ProcessorCount) / running)
+            : Math.Clamp(Environment.ProcessorCount / 2 / running, 1, 4);
+    }
 
     public FixJob? Find(Guid id) => _jobs.GetValueOrDefault(id);
 
@@ -101,9 +142,10 @@ public sealed class FixQueue(
 
     private async Task RunAsync(FixJob job, Track track, CancellationToken stopping)
     {
+        IDisposable turn;
         try
         {
-            await _one.WaitAsync(stopping).ConfigureAwait(false);
+            turn = await Turns.EnterAsync(store.Target(track), true, stopping).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -143,8 +185,7 @@ public sealed class FixQueue(
         finally
         {
             job.Finished = DateTime.UtcNow;
-            SpeechEngine.Doing = null;
-            _one.Release();
+            turn.Dispose();
         }
     }
 
@@ -165,7 +206,7 @@ public sealed class FixQueue(
         Alignment alignment;
         try
         {
-            alignment = await AlignAsync(cues, request, model, cancellationToken).ConfigureAwait(false);
+            alignment = await AlignAsync(cues, request, model, false, cancellationToken).ConfigureAwait(false);
         }
         catch (NoMatchException) when (model is null && download is not null)
         {
@@ -184,7 +225,7 @@ public sealed class FixQueue(
             }
 
             job.Message = "Listening to the audio…";
-            alignment = await AlignAsync(cues, request, model, cancellationToken).ConfigureAwait(false);
+            alignment = await AlignAsync(cues, request, model, false, cancellationToken).ConfigureAwait(false);
         }
 
         if (alignment.Points is null && alignment.Scale == 1 && Math.Abs(alignment.Offset) < 0.15)
@@ -200,7 +241,7 @@ public sealed class FixQueue(
             job.Message = Describe(job.Change);
         }
 
-        if (model is not null && gpu.ShouldCompare())
+        if (model is not null && gpu.ShouldCompare() && Interlocked.Exchange(ref _comparing, 1) == 0)
         {
             _ = Task.Run(() => CompareAsync(request, cues, model, lifetime.ApplicationStopping), CancellationToken.None);
         }
@@ -209,7 +250,7 @@ public sealed class FixQueue(
     /// <summary>Checks one of many tracks, and moves it if it's off by enough to notice.</summary>
     public async Task<FixOutcome> CheckAsync(Track track, SyncRequest sync, CancellationToken cancellationToken)
     {
-        await _one.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using var turn = await Turns.EnterAsync(store.Target(track), false, cancellationToken).ConfigureAwait(false);
         try
         {
             if (!SpeechEngine.Supported)
@@ -222,8 +263,8 @@ public sealed class FixQueue(
             var (original, cues, request) = await PrepareAsync(track, true, limit.Token).ConfigureAwait(false);
             var path = ModelStore.PathOf(ModelStore.Chosen);
             var model = request.CompareWords && File.Exists(path) ? path : null;
-            var alignment = await AlignAsync(cues, request, model, limit.Token).ConfigureAwait(false);
-            if (model is not null && gpu.ShouldCompare())
+            var alignment = await AlignAsync(cues, request, model, true, limit.Token).ConfigureAwait(false);
+            if (model is not null && gpu.ShouldCompare() && Interlocked.Exchange(ref _comparing, 1) == 0)
             {
                 _ = Task.Run(() => CompareAsync(request, cues, model, lifetime.ApplicationStopping), CancellationToken.None);
             }
@@ -257,11 +298,6 @@ public sealed class FixQueue(
         {
             logger.LogWarning(ex, "Couldn't check the subtitles of {Title} ({Track})", track.Title, track.Name);
             return FixOutcome.Problem;
-        }
-        finally
-        {
-            SpeechEngine.Doing = null;
-            _one.Release();
         }
     }
 
@@ -302,7 +338,7 @@ public sealed class FixQueue(
         };
     }
 
-    private async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, string? model, CancellationToken cancellationToken)
+    private async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, string? model, bool share, CancellationToken cancellationToken)
     {
         void Log(string line) => logger.LogInformation("{Line}", line);
         using (var engine = FirstEngine())
@@ -315,10 +351,9 @@ public sealed class FixQueue(
 
         if (SpeechEngine.GpuFound && gpu.UseGpu())
         {
-            GpuChoice.MarkBusy();
             try
             {
-                using var engine = Engine(model, true);
+                using var engine = Engine(model, true, share);
                 return await new Aligner(engine, Log).AlignAsync(cues, request, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not (NoMatchException or OperationCanceledException or IOException))
@@ -326,13 +361,9 @@ public sealed class FixQueue(
                 logger.LogWarning(ex, "The graphics card couldn't be used, so the processor does it");
                 gpu.Write(gpu.Read() with { GpuProblem = "The graphics card couldn't be used: " + ex.Message });
             }
-            finally
-            {
-                GpuChoice.ClearBusy();
-            }
         }
 
-        using (var engine = Engine(model, false))
+        using (var engine = Engine(model, false, share))
         {
             return await new Aligner(engine, Log).AlignAsync(cues, request, cancellationToken).ConfigureAwait(false);
         }
@@ -341,9 +372,10 @@ public sealed class FixQueue(
     /// <summary>Times the graphics card and the processor on the same half minute, start-up included.</summary>
     private async Task CompareAsync(AlignRequest request, IReadOnlyList<Cue> cues, string model, CancellationToken stopping)
     {
+        IDisposable turn;
         try
         {
-            await _one.WaitAsync(stopping).ConfigureAwait(false);
+            turn = await Turns.EnterAsync(null, false, stopping).ConfigureAwait(false); // nothing else may disturb the measurement
         }
         catch (OperationCanceledException)
         {
@@ -367,16 +399,7 @@ public sealed class FixQueue(
                 return Math.Round(watch.Elapsed.TotalSeconds, 2);
             }
 
-            GpuChoice.MarkBusy();
-            double card;
-            try
-            {
-                card = await TimeAsync(true).ConfigureAwait(false);
-            }
-            finally
-            {
-                GpuChoice.ClearBusy();
-            }
+            var card = await TimeAsync(true).ConfigureAwait(false);
 
             if (!SpeechEngine.GpuFound)
             {
@@ -393,41 +416,55 @@ public sealed class FixQueue(
         }
         finally
         {
-            SpeechEngine.Doing = null;
-            _one.Release();
+            Volatile.Write(ref _comparing, 0);
+            turn.Dispose();
         }
     }
 
     /// <summary>An engine that only detects voices. The first one also loads the graphics drivers, which is where a bad one would crash.</summary>
     private SpeechEngine FirstEngine()
     {
-        SpeechEngine.AllowGpu = Plugin.Instance?.Configuration.Processor != "cpu" && gpu.Read().GpuProblem is null;
-        if (!SpeechEngine.AllowGpu)
+        if (SpeechEngine.Loaded)
         {
             return Engine(null, false);
         }
 
-        GpuChoice.MarkBusy();
-        try
+        lock (First)
         {
-            return Engine(null, false);
-        }
-        finally
-        {
-            GpuChoice.ClearBusy();
+            SpeechEngine.AllowGpu = Plugin.Instance?.Configuration.Processor != "cpu" && gpu.Read().GpuProblem is null;
+            SpeechEngine.GpuInUse = busy => (busy ? (Action)GpuChoice.MarkBusy : GpuChoice.ClearBusy)();
+            if (SpeechEngine.Loaded || !SpeechEngine.AllowGpu)
+            {
+                return Engine(null, false);
+            }
+
+            GpuChoice.MarkBusy();
+            try
+            {
+                return Engine(null, false);
+            }
+            finally
+            {
+                GpuChoice.ClearBusy();
+            }
         }
     }
 
-    private static SpeechEngine Engine(string? model, bool useGpu)
-        => new(VoiceModel(), model, ModelStore.Chosen.Heads, Threads, useGpu, LibraryFolder);
+    private SpeechEngine Engine(string? model, bool useGpu, bool share = false)
+        => new(VoiceModel(), model, ModelStore.Chosen.Heads, Threads(share), useGpu, LibraryFolder);
 
     /// <summary>The voice detector's file, taken out of the plugin the first time.</summary>
     private static string VoiceModel()
     {
         const string Name = "silero-v6.2.0.bin";
         var path = Path.Combine(Plugin.DataFolder, "models", Name);
-        if (!File.Exists(path))
+        lock (First)
         {
+            if (File.Exists(path))
+            {
+                return path;
+            }
+
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             using var source = typeof(Plugin).Assembly.GetManifestResourceStream($"{typeof(Plugin).Namespace}.{Name}")!;
             using (var target = File.Create(path + ".part"))

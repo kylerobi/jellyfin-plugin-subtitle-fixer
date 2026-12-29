@@ -5,12 +5,12 @@ A Jellyfin plugin that moves subtitles that are too early or too late to the rig
 - **Only when asked.** Nothing runs by itself, unless you turn on the check of new movies and episodes.
 - **One or many.** Administrators can also sync a season, a whole show or everything at once.
 - **Where people find it.** With [Jellyfin Enhanced](https://github.com/n00bcodr/Jellyfin-Enhanced), it's in the **Report issue** window, under **Subtitles**. Where that isn't offered, it's in the ⋮ menu of an episode or movie. While watching, the video player's subtitle menu has **Sync these subtitles**.
-- **Little work for the server.** It listens to about half a minute near the start and another near the end instead of the whole video, one video at a time.
+- **Little work for the server.** It listens to about half a minute near the start and another near the end instead of the whole video. You choose how many it does at the same time.
 - **Different languages.** If the audio and the subtitles are in the same language, it recognizes the words. If they aren't, it compares when people talk with when lines appear.
 - **Subtitles made for another film speed** (such as 25 instead of 23.976 frames per second) are stretched to fit.
 - **Differences that change along the video**, for example because a moment was cut or added, are followed: it listens at a few more places and moves every line by what fits there.
 - **Leaves the file alone when it isn't sure.** The video is then listed in the settings, where an administrator can match a line by hand.
-- **Undo.** Every original is kept. The person who asked for a fix, and administrators, can undo it.
+- **Undo.** Originals are kept for 30 days, or as long as you choose. The person who asked for a fix, and administrators, can undo it.
 
 ## What it can't do
 
@@ -48,12 +48,12 @@ After a fix from anywhere else, start the video again; a player that is already 
 
 In **Sync now**, search for a show and press **Sync all episodes**, or **Seasons** to pick one season or episode. **Sync everything** checks every movie and episode.
 
-- Subtitles are checked one at a time. The tab shows how far it is and whether the graphics card or the processor recognizes the words, and **Stop** ends it. **Resume** carries on with a stopped sync later, from the same place. After a restart of Jellyfin it carries on where it was.
+- Several subtitles are checked at the same time if the server can handle it (see **Subtitles checked at the same time** below). The tab shows how far it is and whether the graphics card or the processor recognizes the words, and **Stop** ends it. **Resume** carries on with a stopped sync later, from the same place. After a restart of Jellyfin it carries on where it was.
 - It waits while someone is watching (you can turn that off), and fixes that people ask for are done in between.
 - Nobody looks at each result, so it's more careful than a single fix: subtitles that are less than a second off are left alone, and so are ones you matched by hand and forced subtitles.
 - Subtitles inside the videos are skipped unless you tick the option. They're nearly always right, and getting them out means reading each whole video.
 - The next sync only checks subtitles that are new or changed, unless you tick **Check ones again that were checked before**.
-- **History** lists everything that was moved. **Undo all** puts back the originals of a whole sync.
+- **History** lists everything that was moved. **Undo all** puts back the originals of a whole sync, as far as they're still kept: the newest 2,000 fixes, for 30 days unless you change it.
 
 ### New movies and episodes
 
@@ -79,7 +79,9 @@ If the lines are right at the start but wrong near the end, mark a second line n
 | --- | --- |
 | Speech model | How well words are recognized. It's downloaded from huggingface.co the first time (75, 142 or 466 MB) and checked against its published checksum. Until it's there, the plugin compares speech with lines, which needs no download. |
 | Turn speech into text on | The graphics card, the processor, or whichever is faster on this server. |
-| Processor threads | 0 uses half of them, at most 4. |
+| Processor threads | Shared by the subtitles that a sync checks at the same time; a single fix that someone asks for gets all of them. 0 uses at most half of the processor, and at most 4 for each subtitle. |
+| Subtitles checked at the same time | **Automatic** looks at the processor threads and the available memory and picks 1 to 4. You can also choose 1 to 8. Only one uses the graphics card at a time; the others read audio and look for speech meanwhile. More helps most when reading the videos is slow, such as over a network. |
+| Days that a fix can be undone | 30. After that, a fix leaves the history and its kept original is deleted; the moved subtitles stay. 0 has no time limit. At most the newest 2,000 fixes are kept. |
 | Only administrators can fix subtitles | Off by default: everyone can fix the subtitles of videos they can see, and a fix counts for everyone. |
 | Always show the option in the ⋮ menu too | Also when the report window offers it. |
 | Check new movies and episodes by themselves | Off by default. See [New movies and episodes](#new-movies-and-episodes). |

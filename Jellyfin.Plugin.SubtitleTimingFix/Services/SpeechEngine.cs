@@ -22,7 +22,12 @@ public sealed class SpeechEngine : IDisposable
 
     private static readonly Lock LoadLock = new();
     private static bool _loaded;
-    private static volatile bool _expectGpu;
+
+    /// <summary>One at a time on the graphics card: together they aren't faster, and each needs memory there.</summary>
+    private static readonly SemaphoreSlim GpuLane = new(1, 1);
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<SpeechEngine, string> Busy = new();
+    private static volatile bool _sawGpu;
 
     private readonly int _threads;
     private readonly bool _useGpu;
@@ -62,8 +67,21 @@ public sealed class SpeechEngine : IDisposable
     /// <summary>Gets or sets a value indicating whether graphics drivers may be loaded at all. Only counts before the first use.</summary>
     public static bool AllowGpu { get; set; } = true;
 
-    /// <summary>What is being done now: voices (find where people talk, always on the processor), gpu or cpu (recognize words there), or null.</summary>
-    public static string? Doing { get; set; }
+    /// <summary>Gets what is being done now: gpu or cpu (recognize words there), voices (find where people talk, always on the processor), or null.</summary>
+    public static string? Doing
+    {
+        get
+        {
+            var all = Busy.Values.ToHashSet();
+            return all.Contains("gpu") ? "gpu" : all.Contains("cpu") ? "cpu" : all.Contains("voices") ? "voices" : null;
+        }
+    }
+
+    /// <summary>Gets or sets what to call when the graphics card is about to be used (true) and when that's over (false).</summary>
+    public static Action<bool>? GpuInUse { get; set; }
+
+    /// <summary>Gets a value indicating whether the engine's libraries are loaded, graphics drivers included.</summary>
+    public static bool Loaded => _loaded;
 
     /// <summary>Gets a value indicating whether the engine was loaded with Vulkan, so a graphics card can be used.</summary>
     public static bool GpuFound { get; private set; }
@@ -77,7 +95,7 @@ public sealed class SpeechEngine : IDisposable
     /// <summary>When someone speaks, in seconds from the start of the samples.</summary>
     public IReadOnlyList<Speech> FindSpeech(float[] samples)
     {
-        Doing = "voices";
+        Busy[this] = "voices";
         return _detector.DetectSpeech(samples).Select(s => new Speech(s.Start.TotalSeconds, s.End.TotalSeconds)).ToList();
     }
 
@@ -92,8 +110,33 @@ public sealed class SpeechEngine : IDisposable
             return []; // too short for whisper.cpp to time words in, see below
         }
 
-        _expectGpu = _useGpu;
-        Doing = _useGpu && GpuFound ? "gpu" : "cpu";
+        if (!_useGpu)
+        {
+            Busy[this] = "cpu";
+            return await RecognizeAsync(samples, language, cancellationToken).ConfigureAwait(false);
+        }
+
+        await GpuLane.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Busy[this] = GpuFound ? "gpu" : "cpu";
+            _sawGpu = _words is not null && GpuFound; // it's only said when the model is loaded
+            GpuInUse?.Invoke(true);
+            var words = await RecognizeAsync(samples, language, cancellationToken).ConfigureAwait(false);
+
+            // A Vulkan loader without a working driver only shows here: whisper.cpp then uses the processor.
+            GpuFound = _sawGpu;
+            return words;
+        }
+        finally
+        {
+            GpuInUse?.Invoke(false);
+            GpuLane.Release();
+        }
+    }
+
+    private async Task<IReadOnlyList<HeardWord>> RecognizeAsync(ReadOnlyMemory<float> samples, string language, CancellationToken cancellationToken)
+    {
         _words ??= WhisperFactory.FromPath(
             _modelPath ?? throw new InvalidOperationException("No speech model."),
             new WhisperFactoryOptions { UseGpu = _useGpu, UseDtwTimeStamps = true, HeadsPreset = _heads });
@@ -124,10 +167,26 @@ public sealed class SpeechEngine : IDisposable
 
     public void Dispose()
     {
-        _expectGpu = false;
+        Busy.TryRemove(this, out _);
         _detector.Dispose();
         _voice.Dispose();
-        _words?.Dispose();
+        if (!_useGpu || _words is null)
+        {
+            _words?.Dispose();
+            return;
+        }
+
+        GpuLane.Wait();
+        try
+        {
+            GpuInUse?.Invoke(true);
+            _words.Dispose();
+        }
+        finally
+        {
+            GpuInUse?.Invoke(false);
+            GpuLane.Release();
+        }
     }
 
     private static void AddWords(SegmentData segment, List<HeardWord> words)
@@ -230,13 +289,12 @@ public sealed class SpeechEngine : IDisposable
                 Directory.Delete(links, true); // not needed once loaded; this leaves the files themselves alone
             }
 
-            // A Vulkan loader without a working driver only shows when a model is loaded for the graphics card; whisper.cpp
-            // then uses the processor. It says the same when the graphics card wasn't asked for.
+            // whisper.cpp only says this when it was asked to use the graphics card, which happens one at a time.
             LogProvider.AddLogger((_, message) =>
             {
-                if (message?.Contains("no GPU found", StringComparison.Ordinal) == true && _expectGpu)
+                if (message?.Contains("whisper_backend_init_gpu: using ", StringComparison.Ordinal) == true)
                 {
-                    GpuFound = false;
+                    _sawGpu = true;
                 }
             });
             _loaded = true;

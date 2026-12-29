@@ -28,7 +28,11 @@ public sealed class SyncProgress
 
     public int Total { get; set; }
 
+    /// <summary>Gets or sets how many from the start of the list are done.</summary>
     public int Position { get; set; }
+
+    /// <summary>Gets or sets the ones after that which are done too, because several are checked at the same time.</summary>
+    public HashSet<int> Ahead { get; set; } = [];
 
     public int Moved { get; set; }
 
@@ -52,7 +56,7 @@ public sealed class SyncProgress
 }
 
 /// <summary>
-/// Checks all episodes of a season or show, or everything, one subtitle at a time, and new videos when that's turned on. Carries on after a restart of Jellyfin.
+/// Checks all episodes of a season or show, or everything, a few subtitles at a time, and new videos when that's turned on. Carries on after a restart of Jellyfin.
 /// Single fixes that people ask for meanwhile are done in between.
 /// </summary>
 public sealed class BulkSync(
@@ -89,6 +93,15 @@ public sealed class BulkSync(
     private List<SyncRequest> _dropped = [];
     private CancellationTokenSource? _stop;
     private string? _doing;
+    private readonly List<Active> _active = [];
+
+    /// <summary>A video that is being checked.</summary>
+    private sealed class Active(bool isNew)
+    {
+        public bool IsNew { get; } = isNew;
+
+        public string? Doing { get; set; }
+    }
 
     /// <param name="Stopped">The last sync that was stopped and can be resumed.</param>
     private sealed record Saved(SyncProgress? Current, List<SyncRequest> Waiting, SyncProgress? Last, StoppedSync? Stopped = null);
@@ -121,20 +134,22 @@ public sealed class BulkSync(
         lock (_lock)
         {
             var c = _saved.Current;
+            string[] Now(bool isNew) => _active.Where(a => a.IsNew == isNew).Select(a => a.Doing).OfType<string>().Distinct().ToArray();
+            var doing = Now(false);
             return new
             {
                 Current = c is null ? null : new
                 {
-                    c.Request.Name, c.Total, c.Position, c.Moved, c.OnTime, c.NoMatch, c.Skipped, c.Problems,
-                    Doing = _doing,
-                    SecondsLeft = c.Listened >= 5 && c.Position > 0 ? (double?)(c.Seconds / c.Position * (c.Total - c.Position)) : null
+                    c.Request.Name, c.Total, Position = c.Position + c.Ahead.Count, c.Moved, c.OnTime, c.NoMatch, c.Skipped, c.Problems,
+                    Doing = doing.Length == 0 && _doing is { } step ? [step] : doing,
+                    SecondsLeft = c.Listened >= 5 && c.Position > 0 ? (double?)(c.Seconds / (c.Position + c.Ahead.Count) * (c.Total - c.Position - c.Ahead.Count)) : null
                 },
                 Waiting = _saved.Waiting.Select(w => w.Name),
                 Using = queue.Using(),
                 New = _new.Count,
-                NewDoing = c is null ? _doing : null,
-                Resumable = c is null && _saved.Waiting.Count == 0 && _saved.Stopped is { } s ? new { s.Progress.Request.Name, s.Progress.Position, s.Progress.Total, s.Progress.Moved, s.Progress.OnTime, s.Progress.NoMatch, s.Progress.Skipped, s.Progress.Problems, Waiting = s.Waiting.Select(w => w.Name) } : null,
-                Last = _saved.Last is not { } l ? null : new { l.Request.Name, l.Total, l.Position, l.Moved, l.OnTime, l.NoMatch, l.Skipped, l.Problems, l.Finished, l.Stopped }
+                NewDoing = Now(true),
+                Resumable = c is null && _saved.Waiting.Count == 0 && _saved.Stopped is { } s ? new { s.Progress.Request.Name, Position = s.Progress.Position + s.Progress.Ahead.Count, s.Progress.Total, s.Progress.Moved, s.Progress.OnTime, s.Progress.NoMatch, s.Progress.Skipped, s.Progress.Problems, Waiting = s.Waiting.Select(w => w.Name) } : null,
+                Last = _saved.Last is not { } l ? null : new { l.Request.Name, l.Total, Position = l.Position + l.Ahead.Count, l.Moved, l.OnTime, l.NoMatch, l.Skipped, l.Problems, l.Finished, l.Stopped }
             };
         }
     }
@@ -265,9 +280,10 @@ public sealed class BulkSync(
                     _doing = "Continuing in a minute, after Jellyfin has started";
                 }
 
-                await Task.WhenAny(_signal.WaitAsync(stoppingToken), Task.Delay(TimeSpan.FromMinutes(1), stoppingToken)).ConfigureAwait(false);
+                await _signal.WaitAsync(TimeSpan.FromMinutes(1), stoppingToken).ConfigureAwait(false);
             }
 
+            _ = ForgetDailyAsync(stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
                 await CheckNewAsync(stoppingToken).ConfigureAwait(false);
@@ -297,6 +313,30 @@ public sealed class BulkSync(
     }
 
     /// <summary>What this plugin just wrote is as someone wanted it, the original too, so the next sync shouldn't move it again.</summary>
+    private async Task ForgetDailyAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromDays(1));
+        try
+        {
+            do
+            {
+                try
+                {
+                    store.Forget();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    logger.LogWarning(ex, "Couldn't delete old originals");
+                }
+            }
+            while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
+        }
+        catch (OperationCanceledException)
+        {
+            // Jellyfin is stopping.
+        }
+    }
+
     private void Remember(string file)
     {
         lock (_lock)
@@ -345,10 +385,44 @@ public sealed class BulkSync(
     private async Task CheckNewAsync(CancellationToken cancellationToken)
     {
         var files = new HashSet<string>(StringComparer.Ordinal);
+        var running = new Dictionary<Guid, Task>();
+        try
+        {
+            while (true)
+            {
+                if (running.Count < queue.Together && NextNew(running.Keys) is { } next)
+                {
+                    running[next.Key] = CheckNewAsync(next.Key, next.Value, files, cancellationToken);
+                    continue;
+                }
+
+                if (running.Count == 0)
+                {
+                    return;
+                }
+
+                await Task.WhenAny(running.Values).ConfigureAwait(false);
+                foreach (var done in running.Where(r => r.Value.IsCompleted).ToList())
+                {
+                    running.Remove(done.Key);
+                    await done.Value.ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            await EndAsync(running.Values).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Waits until all have ended, however they end.</summary>
+    private static Task EndAsync(IEnumerable<Task> tasks) => Task.WhenAll(tasks).ContinueWith(t => t.Exception, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+
+    private KeyValuePair<Guid, NewVideo>? NextNew(ICollection<Guid> running)
+    {
         while (true)
         {
             KeyValuePair<Guid, NewVideo> next;
-            string? doing;
             lock (_lock)
             {
                 if (!CheckNew)
@@ -357,63 +431,59 @@ public sealed class BulkSync(
                     _new.Clear();
                 }
 
-                next = _new.Where(n => n.Value.Due <= DateTime.UtcNow).OrderBy(n => n.Value.Due).FirstOrDefault();
-                doing = _doing;
+                next = _new.Where(n => n.Value.Due <= DateTime.UtcNow && !running.Contains(n.Key)).OrderBy(n => n.Value.Due).FirstOrDefault();
             }
 
             if (next.Value is null)
             {
-                return;
+                return null;
             }
 
-            if (!next.Value.Unread && store.FindVideo(next.Key, null) is { } video && !store.IsRead(video))
+            if (next.Value.Unread || store.FindVideo(next.Key, null) is not { } video || store.IsRead(video))
             {
-                // Its turn comes when Jellyfin reports that it has read it, or after a day.
-                lock (_lock)
-                {
-                    if (_new.TryGetValue(next.Key, out var same) && same == next.Value)
-                    {
-                        _new[next.Key] = same with { Due = DateTime.UtcNow.AddDays(1), Unread = true };
-                        _newChanged = true;
-                    }
-                }
-
-                continue;
+                return next;
             }
 
-            var request = new SyncRequest(Guid.Empty, next.Key, "New videos", false, false, false, Guid.Empty);
-            var count = new SyncProgress { Request = request };
-            try
-            {
-                await CheckVideoAsync(count, next.Key, files, cancellationToken, next.Value.Added ? null : DateTime.UtcNow - Recent).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                logger.LogWarning(ex, "Couldn't check the new video {Id}", next.Key);
-            }
-            finally
-            {
-                lock (_lock)
-                {
-                    _doing = doing;
-                }
-            }
-
+            // Its turn comes when Jellyfin reports that it has read it, or after a day.
             lock (_lock)
             {
-                // Unless it changed again meanwhile.
-                if (_new.TryGetValue(next.Key, out var now) && now == next.Value)
+                if (_new.TryGetValue(next.Key, out var same) && same == next.Value)
                 {
-                    _new.Remove(next.Key);
+                    _new[next.Key] = same with { Due = DateTime.UtcNow.AddDays(1), Unread = true };
                     _newChanged = true;
                 }
             }
+        }
+    }
 
-            if (count.Listened > 0)
+    private async Task CheckNewAsync(Guid id, NewVideo video, HashSet<string> files, CancellationToken cancellationToken)
+    {
+        await Task.Yield();
+        var request = new SyncRequest(Guid.Empty, id, "New videos", false, false, false, Guid.Empty);
+        var count = new SyncProgress { Request = request };
+        try
+        {
+            await CheckVideoAsync(count, id, files, cancellationToken, true, video.Added ? null : DateTime.UtcNow - Recent).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Couldn't check the new video {Id}", id);
+        }
+
+        lock (_lock)
+        {
+            // Unless it changed again meanwhile.
+            if (_new.TryGetValue(id, out var now) && now == video)
             {
-                SaveChecked();
-                SaveNew();
+                _new.Remove(id);
+                _newChanged = true;
             }
+        }
+
+        if (count.Listened > 0)
+        {
+            SaveChecked();
+            SaveNew();
         }
     }
 
@@ -474,36 +544,48 @@ public sealed class BulkSync(
                 _items = Videos(sync.Request);
                 sync.Total = _items.Count;
                 sync.Position = 0;
+                sync.Ahead.Clear();
                 File.WriteAllText(ItemsPath, JsonSerializer.Serialize(_items));
                 Save();
             }
 
             var files = new HashSet<string>(StringComparer.Ordinal); // several versions of a video can share a subtitle file
-            while (sync.Position < _items.Count)
+            var running = new List<Task>();
+            var next = sync.Position;
+            try
             {
-                stop.Token.ThrowIfCancellationRequested();
-                await CheckNewAsync(stop.Token).ConfigureAwait(false);
-                try
+                while (true)
                 {
-                    await CheckVideoAsync(sync, _items[sync.Position], files, stop.Token).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    // One odd video shouldn't end the whole sync.
-                    logger.LogWarning(ex, "Couldn't check video {Id}", _items[sync.Position]);
-                    Count(sync, s => s.Problems++);
-                }
+                    stop.Token.ThrowIfCancellationRequested();
+                    await CheckNewAsync(stop.Token).ConfigureAwait(false);
+                    while (next < _items.Count && running.Count < queue.Together)
+                    {
+                        var index = next++;
+                        if (!IsDone(sync, index))
+                        {
+                            running.Add(CheckOneAsync(sync, index, files, stop.Token));
+                        }
+                    }
 
-                lock (_lock)
-                {
-                    sync.Position++;
-                    Save();
-                }
+                    if (running.Count == 0)
+                    {
+                        break;
+                    }
 
-                if (sync.Position % 25 == 0)
-                {
-                    SaveChecked();
+                    // Looks for new videos now and then, also while all of these are waiting for people to stop watching.
+                    using var enough = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                    await Task.WhenAny([.. running, Task.Delay(TimeSpan.FromSeconds(15), enough.Token)]).ConfigureAwait(false);
+                    await enough.CancelAsync().ConfigureAwait(false);
+                    foreach (var done in running.Where(r => r.IsCompleted).ToList())
+                    {
+                        running.Remove(done);
+                        await done.ConfigureAwait(false);
+                    }
                 }
+            }
+            finally
+            {
+                await EndAsync(running).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested)
@@ -547,6 +629,47 @@ public sealed class BulkSync(
             sync.Request.Name, sync.Stopped ? "stopped" : "finished", sync.Moved, sync.OnTime, sync.NoMatch, sync.Skipped, sync.Problems);
     }
 
+    private bool IsDone(SyncProgress sync, int index)
+    {
+        lock (_lock)
+        {
+            return index < sync.Position || sync.Ahead.Contains(index);
+        }
+    }
+
+    private async Task CheckOneAsync(SyncProgress sync, int index, HashSet<string> files, CancellationToken cancellationToken)
+    {
+        await Task.Yield();
+        try
+        {
+            await CheckVideoAsync(sync, _items[index], files, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // One odd video shouldn't end the whole sync.
+            logger.LogWarning(ex, "Couldn't check video {Id}", _items[index]);
+            Count(sync, s => s.Problems++);
+        }
+
+        bool save;
+        lock (_lock)
+        {
+            sync.Ahead.Add(index);
+            while (sync.Ahead.Remove(sync.Position))
+            {
+                sync.Position++;
+            }
+
+            save = (sync.Position + sync.Ahead.Count) % 25 == 0;
+            Save();
+        }
+
+        if (save)
+        {
+            SaveChecked();
+        }
+    }
+
     private List<Guid> Videos(SyncRequest request)
     {
         var query = new InternalItemsQuery
@@ -567,7 +690,7 @@ public sealed class BulkSync(
     }
 
     /// <summary>Gets the speech model before starting, so most subtitles can be done in one go. Goes on without it if that fails.</summary>
-    private async Task ModelAsync(CancellationToken cancellationToken)
+    private async Task ModelAsync(Active active, CancellationToken cancellationToken)
     {
         if (_modelFailed || File.Exists(ModelStore.PathOf(ModelStore.Chosen)))
         {
@@ -576,7 +699,7 @@ public sealed class BulkSync(
 
         lock (_lock)
         {
-            _doing = $"Downloading the speech model ({ModelStore.Chosen.Megabytes} MB, only the first time)";
+            active.Doing = $"Downloading the speech model ({ModelStore.Chosen.Megabytes} MB, only the first time)";
         }
 
         try
@@ -590,20 +713,45 @@ public sealed class BulkSync(
         }
     }
 
-    private async Task CheckVideoAsync(SyncProgress sync, Guid itemId, HashSet<string> files, CancellationToken cancellationToken, DateTime? writtenAfter = null)
+    private async Task CheckVideoAsync(SyncProgress sync, Guid itemId, HashSet<string> files, CancellationToken cancellationToken, bool isNew = false, DateTime? writtenAfter = null)
     {
         if (store.FindVideo(itemId, null) is not { } video)
         {
             return;
         }
 
+        var active = new Active(isNew);
+        lock (_lock)
+        {
+            _doing = null;
+            _active.Add(active);
+        }
+
+        try
+        {
+            await CheckTracksAsync(sync, video, files, active, writtenAfter, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_lock)
+            {
+                _active.Remove(active);
+            }
+        }
+    }
+
+    private async Task CheckTracksAsync(SyncProgress sync, Video video, HashSet<string> files, Active active, DateTime? writtenAfter, CancellationToken cancellationToken)
+    {
         var listened = false;
         var watch = new System.Diagnostics.Stopwatch();
         foreach (var track in store.Tracks(video).Where(t => (t.Stream.IsExternal || sync.Request.Embedded) && !t.Stream.IsForced && queue.IsWanted(t)).ToList())
         {
-            if (track.Stream.IsExternal && !files.Add(track.Stream.Path))
+            lock (files)
             {
-                continue;
+                if (track.Stream.IsExternal && !files.Add(track.Stream.Path))
+                {
+                    continue;
+                }
             }
 
             var file = track.Stream.IsExternal ? track.Stream.Path : track.Source.Path;
@@ -613,18 +761,18 @@ public sealed class BulkSync(
             }
 
             // A subtitle file by its path, one inside a video by its number there. A new file has a new time.
-            var key = track.Stream.IsExternal ? file : $"{file}#{track.IndexInFile(track.Stream)}";
+            var key = track.File;
             if ((!sync.Request.Again && WasChecked(key, file)) || store.IsByHand(track))
             {
                 Count(sync, s => s.Skipped++);
                 continue;
             }
 
-            await WaitForViewersAsync(sync.Request, cancellationToken).ConfigureAwait(false);
-            await ModelAsync(cancellationToken).ConfigureAwait(false);
+            await WaitForViewersAsync(sync.Request, active, cancellationToken).ConfigureAwait(false);
+            await ModelAsync(active, cancellationToken).ConfigureAwait(false);
             lock (_lock)
             {
-                _doing = $"{track.Title} · {track.Name}";
+                active.Doing = $"{track.Title} · {track.Name}";
             }
 
             listened = true;
@@ -652,7 +800,7 @@ public sealed class BulkSync(
 
         Count(sync, s =>
         {
-            s.Seconds += watch.Elapsed.TotalSeconds;
+            s.Seconds += watch.Elapsed.TotalSeconds / queue.Together; // so it's about how long the whole sync takes
             s.Listened += listened ? 1 : 0;
         });
     }
@@ -675,16 +823,15 @@ public sealed class BulkSync(
         }
     }
 
-    private async Task WaitForViewersAsync(SyncRequest request, CancellationToken cancellationToken)
+    private async Task WaitForViewersAsync(SyncRequest request, Active active, CancellationToken cancellationToken)
     {
         while (request.Wait && sessions.Sessions.Any(s => s.NowPlayingItem is not null && s.PlayState?.IsPaused != true))
         {
             lock (_lock)
             {
-                _doing = "Waiting, because someone is watching";
+                active.Doing = "Waiting, because someone is watching";
             }
 
-            await CheckNewAsync(cancellationToken).ConfigureAwait(false);
             await Task.Delay(TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
         }
     }

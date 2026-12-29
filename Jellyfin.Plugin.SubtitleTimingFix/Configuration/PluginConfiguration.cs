@@ -13,6 +13,12 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>Gets or sets how many processor threads to use. 0 means half of them, at most 4.</summary>
     public int Threads { get; set; }
 
+    /// <summary>Gets or sets how many subtitles are worked on at the same time. 0 chooses a number that suits this server.</summary>
+    public int Together { get; set; }
+
+    /// <summary>Gets or sets how many days a fix can be undone. After that its original is deleted. 0 has no time limit.</summary>
+    public int KeepDays { get; set; } = 30;
+
     /// <summary>Gets or sets a value indicating whether only administrators can fix subtitles.</summary>
     public bool AdminsOnly { get; set; }
 

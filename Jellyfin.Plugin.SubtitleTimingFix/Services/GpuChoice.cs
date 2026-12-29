@@ -68,7 +68,8 @@ public sealed class GpuChoice
     public void Write(Speed speed)
     {
         Directory.CreateDirectory(Plugin.DataFolder);
-        File.WriteAllText(TimesPath, JsonSerializer.Serialize(speed));
+        File.WriteAllText(TimesPath + ".tmp", JsonSerializer.Serialize(speed));
+        File.Move(TimesPath + ".tmp", TimesPath, true);
     }
 
     /// <summary>Forgets what was measured and any problem, to try the graphics card again.</summary>

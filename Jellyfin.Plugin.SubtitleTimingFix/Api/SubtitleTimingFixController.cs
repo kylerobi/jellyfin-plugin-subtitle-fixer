@@ -119,6 +119,7 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
             SpeechEngine.Supported,
             Model = new { model.Id, model.Megabytes, Ready = System.IO.File.Exists(ModelStore.PathOf(model)), models.Progress, models.Error },
             Speed = new { speed.Gpu, speed.Cpu, speed.GpuProblem, SpeechEngine.NoGpu },
+            Together = queue.TogetherInfo(),
             Failures = store.Failures()
         });
     }
@@ -162,11 +163,14 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
     public ActionResult Changes([FromQuery, Range(0, int.MaxValue)] int start, [FromQuery] string? search)
     {
         Response.Headers.CacheControl = "no-store";
+        store.Forget(); // also right after the number of days was changed
         var all = store.Changes();
         var found = string.IsNullOrWhiteSpace(search) ? all : all.Where(c => c.Title.Contains(search.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
         return Ok(new
         {
             Total = found.Count,
+            KeepDays = Plugin.Instance?.Configuration.KeepDays ?? 0,
+            Megabytes = Math.Round(store.OriginalsSize() / 1e6, 1),
             Syncs = all.Where(c => c.SyncId is not null).GroupBy(c => c.SyncId).Take(20).Select(g => new { Id = g.Key, Name = g.First().SyncName, Count = g.Count(), g.First().When }),
             Changes = found.Skip(start).Take(100).Select(c => new { c.Id, c.ItemId, c.Path, c.Title, c.TrackName, c.ByHand, New = c.SyncName is not null && c.SyncId is null, c.When, Message = FixQueue.DescribeMove(c) })
         });
