@@ -587,7 +587,7 @@
         sheet.querySelectorAll('.actionSheetMenuItem').forEach(function (other) {
             if (/^-?\d+$/.test(other.dataset.id || '')) other.addEventListener('click', function () { stopHeard(); });
         });
-        var entry = menuEntry(chosen, 'Make subtitles from the sound', on ? 'check' : 'hearing', function () {
+        var entry = menuEntry(chosen, 'Live Subtitles', on ? 'check' : 'hearing', function () {
             if (heard) return;
             if (isLive(now)) startHeard();
             else warn(startHeard);
@@ -611,7 +611,7 @@
         dialog.setAttribute('aria-modal', 'true');
         dialog.setAttribute('aria-labelledby', 'stf-title');
         dialog.setAttribute('aria-describedby', 'stf-warning');
-        var title = el('h2', '', 'Make subtitles from the sound?');
+        var title = el('h2', '', 'Turn on Live Subtitles?');
         title.id = 'stf-title';
         var text = el('div', 'stf-panel');
         text.id = 'stf-warning';
@@ -621,7 +621,7 @@
         var buttons = el('div', 'stf-buttons');
         var no = el('button', 'raised emby-button', 'Cancel');
         no.type = 'button';
-        var yes = el('button', 'raised emby-button', 'Make them anyway');
+        var yes = el('button', 'raised emby-button', 'Turn on anyway');
         yes.type = 'button';
         buttons.append(no, yes);
         dialog.append(title, text, buttons);
@@ -716,8 +716,8 @@
             take(result, now);
         }, function (error) {
             if (heard !== mine || mine.of !== of) return;
-            stopHeard(error && error.status === 403 ? 'Subtitles made from the sound were turned off by an administrator.'
-                : error && error.status === 404 ? 'Subtitles can\'t be made from the sound of this ' + (live ? 'channel.' : 'video.')
+            stopHeard(error && error.status === 403 ? 'Live Subtitles were turned off by an administrator.'
+                : error && error.status === 404 ? 'Live Subtitles can\'t be made for this ' + (live ? 'channel.' : 'video.')
                     : 'The connection was lost.');
         });
     }

@@ -11,7 +11,7 @@ A Jellyfin plugin that moves subtitles that are too early or too late to the rig
 - **Differences that change along the video**, for example because a moment was cut or added, are followed: it listens at a few more places and moves every line by what fits there.
 - **Leaves the file alone when it isn't sure.** The video is then listed in the settings, where an administrator can match a line by hand.
 - **Undo.** Originals are kept for 30 days, or as long as you choose. The person who asked for a fix, and administrators, can undo it.
-- **Subtitles made from the sound.** For Live TV, movies and shows without subtitles, the plugin can write along with what is said while someone watches. Off until you turn it on.
+- **Live Subtitles, made from the sound.** For Live TV, movies and shows without subtitles, the plugin can write along with what is said while someone watches. Off until you turn it on.
 
 ## What it can't do
 
@@ -43,9 +43,9 @@ Choose the subtitles in the video player, open the subtitle menu again and press
 
 After a fix from anywhere else, start the video again; a player that is already open keeps the old times.
 
-## Subtitles made from the sound
+## Live Subtitles
 
-Turn this on under **Settings → Subtitles made from the sound**, separately for Live TV and for movies and shows. People then find **Make subtitles from the sound** in the video player's subtitle menu, also when a video has no subtitles.
+Live Subtitles are made from the sound while someone watches. Turn them on under **Settings → Live Subtitles**, separately for Live TV and for movies and shows. People then find **Live Subtitles** in the video player's subtitle menu, also when a video has no subtitles.
 
 - **They have mistakes.** Names and unclear speech often go wrong. For movies and shows, people first see a warning that these subtitles can be less accurate and can slow down their stream, and that other subtitles are the better choice.
 - **Live TV plays about 12 seconds behind the broadcast** with them on, so the words are there in time.

@@ -137,7 +137,7 @@ public sealed class Listener(
 
     private static string Unavailable(bool live) => live
         ? "Subtitles on Live TV aren't available at this time."
-        : "Subtitles made from the sound aren't available at this time.";
+        : "Live Subtitles aren't available at this time.";
 
     public Viewer? Find(Guid id, string owner) => _all.GetValueOrDefault(id) is { } found && found.Owner == owner ? found : null;
 
@@ -207,7 +207,7 @@ public sealed class Listener(
         {
             if (await BusyAsync(stop.Token).ConfigureAwait(false) is { } busy)
             {
-                logger.LogInformation("No subtitles from the sound now: the server is {Busy:0}% busy", busy * 100);
+                logger.LogInformation("No Live Subtitles now: the server is {Busy:0}% busy", busy * 100);
                 listening.End("unavailable", Unavailable(listening.Live));
                 return;
             }
@@ -229,8 +229,8 @@ public sealed class Listener(
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Couldn't make subtitles from the sound");
-            listening.End("failed", ex is IOException && models.Error is not null && ex.Message == models.Error ? ex.Message : "Subtitles couldn't be made from the sound. The details are in Jellyfin's log.");
+            logger.LogError(ex, "Couldn't make Live Subtitles");
+            listening.End("failed", ex is IOException && models.Error is not null && ex.Message == models.Error ? ex.Message : "Live Subtitles couldn't be made. The details are in Jellyfin's log.");
         }
         finally
         {
@@ -362,7 +362,7 @@ public sealed class Listener(
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
-                    logger.LogInformation("Stopped making subtitles from the sound: this server is far too busy");
+                    logger.LogInformation("Stopped making Live Subtitles: this server is far too busy");
                     listening.End("unavailable", Unavailable(listening.Live));
                     return;
                 }
@@ -388,7 +388,7 @@ public sealed class Listener(
                 listening.Load = measured == 1 ? load : (listening.Load * 0.8) + (load * 0.2);
                 if (measured == 2 && Load > MostLoad)
                 {
-                    logger.LogInformation("No subtitles from the sound now: they would keep the server busy {Load:0}% of the time", Load * 100);
+                    logger.LogInformation("No Live Subtitles now: they would keep the server busy {Load:0}% of the time", Load * 100);
                     listening.End("unavailable", Unavailable(listening.Live));
                     return;
                 }
@@ -396,7 +396,7 @@ public sealed class Listener(
                 late = made.Start + made.Length < listening.At ? late + made.Length : 0;
                 if (late > 25)
                 {
-                    logger.LogInformation("Stopped making subtitles from the sound: this server is too busy to keep up");
+                    logger.LogInformation("Stopped making Live Subtitles: this server is too busy to keep up");
                     listening.End("unavailable", Unavailable(listening.Live));
                     return;
                 }
