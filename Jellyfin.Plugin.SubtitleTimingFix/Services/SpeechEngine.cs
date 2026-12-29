@@ -200,8 +200,22 @@ public sealed class SpeechEngine : IDisposable
                 NativeLibrary.Load(Path.Combine(libraryFolder, "runtimes", architecture, "libgomp.so.1"));
             }
 
-            RuntimeOptions.LibraryPath = Path.Combine(libraryFolder, "any");
-            RuntimeOptions.RuntimeLibraryOrder = CanUseVulkan()
+            var vulkan = CanUseVulkan();
+            string? links = null;
+            if (vulkan && !(Avx2.IsSupported && Fma.IsSupported))
+            {
+                try
+                {
+                    links = WithoutAvx2(libraryFolder);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    vulkan = false;
+                }
+            }
+
+            RuntimeOptions.LibraryPath = Path.Combine(links ?? libraryFolder, "any");
+            RuntimeOptions.RuntimeLibraryOrder = vulkan
                 ? [RuntimeLibrary.Vulkan, RuntimeLibrary.Cpu, RuntimeLibrary.CpuNoAvx]
                 : [RuntimeLibrary.Cpu, RuntimeLibrary.CpuNoAvx];
 
@@ -209,6 +223,11 @@ public sealed class SpeechEngine : IDisposable
             using (WhisperVadFactory.FromPath(voiceModelPath, new WhisperFactoryOptions { UseGpu = false }))
             {
                 GpuFound = RuntimeOptions.LoadedLibrary == RuntimeLibrary.Vulkan;
+            }
+
+            if (links is not null)
+            {
+                Directory.Delete(links, true); // not needed once loaded; this leaves the files themselves alone
             }
 
             // A Vulkan loader without a working driver only shows when a model is loaded for the graphics card; whisper.cpp
@@ -225,12 +244,33 @@ public sealed class SpeechEngine : IDisposable
     }
 
     /// <summary>
+    /// The build for graphics cards comes with processor code that needs AVX2, which virtual machines often hide. Only that one
+    /// file does, and the build for old processors has the same file without it. So this puts links to the right files in a
+    /// temporary folder, laid out the way Whisper.net looks for them.
+    /// </summary>
+    private static string WithoutAvx2(string libraryFolder)
+    {
+        var from = Path.Combine(libraryFolder, "runtimes");
+        var root = Directory.CreateTempSubdirectory("subtitle-timing-fix-").FullName;
+        var vulkan = Directory.CreateDirectory(Path.Combine(root, "runtimes", "vulkan", "linux-x64")).FullName;
+        foreach (var file in Directory.EnumerateFiles(Path.Combine(from, "vulkan", "linux-x64")))
+        {
+            var name = Path.GetFileName(file);
+            File.CreateSymbolicLink(Path.Combine(vulkan, name), name.StartsWith("libggml-cpu", StringComparison.Ordinal) ? Path.Combine(from, "noavx", "linux-x64", name) : file);
+        }
+
+        // For when the graphics card's build can't be loaded.
+        Directory.CreateSymbolicLink(Path.Combine(root, "runtimes", "noavx"), Path.Combine(from, "noavx"));
+        return root;
+    }
+
+    /// <summary>
     /// Whether there's a graphics card and a Vulkan loader. Jellyfin's ffmpeg package has a loader with the Intel and AMD
     /// drivers; NVIDIA's driver comes from the host.
     /// </summary>
     private static bool CanUseVulkan()
     {
-        if (!AllowGpu || RuntimeInformation.ProcessArchitecture != Architecture.X64 || !Avx2.IsSupported || !Fma.IsSupported
+        if (!AllowGpu || RuntimeInformation.ProcessArchitecture != Architecture.X64
             || !(File.Exists("/dev/nvidiactl") || (Directory.Exists("/dev/dri") && Directory.EnumerateFiles("/dev/dri", "renderD*").Any())
                 || Environment.GetEnvironmentVariable("SUBTITLETIMINGFIX_TEST_VULKAN") == "1"))
         {
