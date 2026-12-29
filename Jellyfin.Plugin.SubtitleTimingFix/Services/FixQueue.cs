@@ -401,8 +401,7 @@ public sealed class FixQueue(
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             limit.CancelAfter(TimeSpan.FromMinutes(20));
             var (original, cues, request) = await PrepareAsync(track, true, limit.Token).ConfigureAwait(false);
-            var path = ModelStore.PathOf(ModelStore.Chosen);
-            var model = request.CompareWords && File.Exists(path) ? path : null;
+            var model = request.CompareWords ? ModelStore.Find(ModelStore.Chosen) : null;
             var alignment = await AlignTrackAsync(track, cues, request, model, true, sync.Embedded, limit.Token).ConfigureAwait(false);
             if (model is not null && gpu.ShouldCompare() && Interlocked.Exchange(ref _comparing, 1) == 0)
             {

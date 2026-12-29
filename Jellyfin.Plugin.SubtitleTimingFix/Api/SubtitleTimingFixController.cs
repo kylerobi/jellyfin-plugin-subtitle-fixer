@@ -118,7 +118,7 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
         return Ok(new
         {
             SpeechEngine.Supported,
-            Model = new { model.Id, model.Megabytes, Ready = System.IO.File.Exists(ModelStore.PathOf(model)), models.Progress, models.Error },
+            Model = new { model.Id, model.Megabytes, Ready = ModelStore.Find(model) is not null, models.Progress, models.Error },
             Speed = new { speed.Gpu, speed.Cpu, speed.GpuProblem, SpeechEngine.NoGpu },
             Together = queue.TogetherInfo(),
             Failures = store.Failures(),
