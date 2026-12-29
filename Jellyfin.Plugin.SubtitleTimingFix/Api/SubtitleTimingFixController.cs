@@ -120,7 +120,8 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
             Model = new { model.Id, model.Megabytes, Ready = System.IO.File.Exists(ModelStore.PathOf(model)), models.Progress, models.Error },
             Speed = new { speed.Gpu, speed.Cpu, speed.GpuProblem, SpeechEngine.NoGpu },
             Together = queue.TogetherInfo(),
-            Failures = store.Failures()
+            Failures = store.Failures(),
+            Retry = queue.Retry is { } r ? new { r.Total, r.Done, r.Fixed, r.Running, r.Stopped } : null
         });
     }
 
@@ -224,6 +225,28 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
     public ActionResult RemoveFailure([FromBody] KeyBody body)
     {
         store.RemoveFailure(body.Key);
+        return NoContent();
+    }
+
+    /// <summary>Tries everything in the list again, in the background. The status says how far it is.</summary>
+    [Authorize(Policy = Admin)]
+    [HttpPost("Admin/Failures/Retry")]
+    public ActionResult RetryFailures()
+    {
+        if (!SpeechEngine.Supported)
+        {
+            return BadRequest();
+        }
+
+        queue.RetryAll(UserId ?? Guid.Empty);
+        return NoContent();
+    }
+
+    [Authorize(Policy = Admin)]
+    [HttpPost("Admin/Failures/Retry/Stop")]
+    public ActionResult StopRetry()
+    {
+        queue.StopRetry();
         return NoContent();
     }
 

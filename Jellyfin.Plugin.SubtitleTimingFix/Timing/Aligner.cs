@@ -79,10 +79,13 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
     private const double Findable = 900;
 
     /// <summary>How many more places to listen at when the difference changes along the video.</summary>
-    private const int MostBetween = 14;
+    private const int MostBetween = 24;
 
-    /// <summary>Seconds of audio turned into text after which it settles for what it knows.</summary>
-    private const double MostHeard = 600;
+    /// <summary>Seconds of audio turned into text between the start and the end after which it settles for what it knows.</summary>
+    private const double MostHeard = 900;
+
+    /// <summary>Lines of scenes the video doesn't have, as a share of all lines, that may be left over.</summary>
+    private const double MostExtra = 0.12;
 
     /// <summary>The speech pattern needs at least this many lines to go by.</summary>
     private const int MinLines = 20;
@@ -187,7 +190,8 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
     {
         var points = new List<MatchPoint> { start, end };
         var silent = new HashSet<MatchPoint>(); // nothing was recognized between this one and the next
-        for (var tries = 0; tries < MostBetween && _heard < MostHeard; tries++)
+        var most = _heard + MostHeard; // what was heard before doesn't count: a sync checks for voices in much more audio first
+        for (var tries = 0; tries < MostBetween && _heard < most; tries++)
         {
             // The longest stretch where the difference changes, and that can still be made shorter.
             var i = Enumerable.Range(0, points.Count - 1)
@@ -233,6 +237,7 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
         }
 
         var shifts = new List<ShiftPoint>();
+        var extra = 0;
         for (var i = 0; i < points.Count; i++)
         {
             shifts.Add(new ShiftPoint(points[i].SubtitleTime, points[i].Offset));
@@ -254,12 +259,12 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
                 continue; // little by little, so nothing is off by more than a part of it
             }
 
-            if (await JumpAsync(inside, a.Offset, b.Offset, request, cancellationToken).ConfigureAwait(false) is not var (last, next))
+            if (await JumpAsync(inside, a.Offset, b.Offset, request, cancellationToken).ConfigureAwait(false) is not var (last, next, between) || (extra += between) > cues.Count * MostExtra)
             {
-                return null; // these lines belong to a scene this video doesn't have
+                return null;
             }
 
-            log?.Invoke(FormattableString.Invariant($"Jumps {jump:+0.00;-0.00} s between {last.End:0.0} and {next.Start:0.0} s"));
+            log?.Invoke(FormattableString.Invariant($"Jumps {jump:+0.00;-0.00} s between {last.End:0.0} and {next.Start:0.0} s, {between} lines too many"));
             shifts[^1] = new ShiftPoint(Math.Min(a.SubtitleTime, last.End), a.Offset);
             shifts.Add(new ShiftPoint(last.End, a.Offset));
             shifts.Add(new ShiftPoint(Math.Max(next.Start, last.End + 0.001), b.Offset));
@@ -273,36 +278,52 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
     /// <summary>
     /// Finds the two lines between which the difference jumps: lines before it should appear when someone starts talking with
     /// the first difference, and lines after it with the second. Pauses are preferred, since cuts are rarely in mid-sentence.
-    /// Null when lines would end up in another order everywhere.
+    /// When the video lacks a scene, its lines are left over between the two, and end up squeezed into the cut.
     /// </summary>
-    private async Task<(Cue Last, Cue Next)?> JumpAsync(List<Cue> lines, double before, double after, AlignRequest request, CancellationToken cancellationToken)
+    private async Task<(Cue Last, Cue Next, int Between)?> JumpAsync(List<Cue> lines, double before, double after, AlignRequest request, CancellationToken cancellationToken)
     {
         var from = Math.Max(0, lines[0].Start + Math.Min(before, after) - 3);
         var samples = await request.ReadAudio(from, lines[^1].Start + Math.Max(before, after) + 3 - from, cancellationToken).ConfigureAwait(false);
         var starts = engine.FindSpeech(samples).Select(s => s.Start + from).ToList();
         double Miss(Cue line, double offset) => starts.Count == 0 ? 0 : Math.Min(0.8, starts.Min(s => Math.Abs(s - line.Start - offset)));
 
-        var cost = lines.Skip(1).Sum(l => Miss(l, after)) + Miss(lines[0], before);
-        var best = (At: -1, Cost: double.MaxValue);
+        // What all lines up to one cost with the first difference, and all from one on with the second.
+        var first = new double[lines.Count];
+        var second = new double[lines.Count];
+        for (var i = 0; i < lines.Count; i++)
+        {
+            first[i] = Miss(lines[i], before) + (i > 0 ? first[i - 1] : 0);
+        }
+
+        for (var i = lines.Count - 1; i >= 0; i--)
+        {
+            second[i] = Miss(lines[i], after) + (i < lines.Count - 1 ? second[i + 1] : 0);
+        }
+
+        var best = (Last: -1, Next: -1, Cost: double.MaxValue);
         for (var i = 0; i < lines.Count - 1; i++)
         {
-            // The jump comes after line i.
-            if (i > 0)
+            for (var next = i + 1; next < lines.Count; next++)
             {
-                cost += Miss(lines[i], before) - Miss(lines[i], after);
-            }
+                // What's left of the pause in the video. The subtitles were made for a cut there, so they have a pause too.
+                var pause = lines[next].Start + after - lines[i].End - before;
+                if (lines[next].Start + after > lines[i].Start + before + 0.3)
+                {
+                    var cost = first[i] + second[next] + ((next - i - 1) * 0.6) - (Math.Clamp(Math.Min(pause, lines[i + 1].Start - lines[i].End), -4, 4) * 0.15);
+                    if (cost < best.Cost)
+                    {
+                        best = (i, next, cost);
+                    }
 
-            // What's left of the pause in the video.
-            var pause = lines[i + 1].Start + after - lines[i].End - before;
-            var withPause = cost - (Math.Clamp(pause, -4, 4) * 0.15);
-            var inOrder = lines[i + 1].Start + after > lines[i].Start + before + 0.3;
-            if (inOrder && withPause < best.Cost)
-            {
-                best = (i, withPause);
+                    if (pause > 0)
+                    {
+                        break; // leaving out more only makes sense until the lines fit
+                    }
+                }
             }
         }
 
-        return best.At < 0 ? null : (lines[best.At], lines[best.At + 1]);
+        return best.Last < 0 ? null : (lines[best.Last], lines[best.Next], best.Next - best.Last - 1);
     }
 
     /// <summary>Listens around these times in the audio, one after the other, until a line is recognized.</summary>

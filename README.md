@@ -15,7 +15,7 @@ A Jellyfin plugin that moves subtitles that are too early or too late to the rig
 ## What it can't do
 
 - Picture subtitles (Blu-ray PGS, DVD VobSub) have no text times to change.
-- Subtitles for a very different cut of the video, such as an extended edition with lines this video doesn't have, can't be fitted. The plugin says so and changes nothing. If the subtitles are in another language than the audio, it can only follow one shift or another film speed.
+- Subtitles for a longer cut of the video keep the lines of scenes this video doesn't have; those flash by at the cut. When there are too many of them, or it isn't clear where the videos differ, the plugin says so and changes nothing. If the subtitles are in another language than the audio, it can only follow one shift or another film speed.
 - The option shows in Jellyfin's web client and in apps built on it. Other apps don't load it, but they do play the fixed subtitles.
 - Automatic fixing needs Jellyfin on Linux (x64 or arm64), which includes the Docker image. On other systems the plugin loads, but only shifting by hand is available.
 
@@ -74,7 +74,7 @@ Under **Settings → Subtitle languages** you can limit new videos, seasons, sho
 
 ## Match by hand
 
-The **Sync now** tab also lists what the plugin couldn't match, with **Try again** and **Match by hand**. A single try is a little less strict than a sync of many, so it can find a match that the sync left alone. You can search for any other video there too, and **History** has **Match again by hand** for subtitles that were moved.
+The **Sync now** tab also lists what the plugin couldn't match, with **Try again** and **Match by hand**. **Try all again** does the whole list in the background, which is useful after an update of the plugin. A single try is a little less strict than a sync of many, so it can find a match that the sync left alone. You can search for any other video there too, and **History** has **Match again by hand** for subtitles that were moved.
 
 1. Press play and listen for a sentence that's in the list.
 2. Press **Said now** next to that line at the moment it starts.
