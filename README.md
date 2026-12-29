@@ -8,13 +8,14 @@ A Jellyfin plugin that moves subtitles that are too early or too late to the rig
 - **Little work for the server.** It listens to about half a minute near the start and another near the end instead of the whole video, one video at a time.
 - **Different languages.** If the audio and the subtitles are in the same language, it recognizes the words. If they aren't, it compares when people talk with when lines appear.
 - **Subtitles made for another film speed** (such as 25 instead of 23.976 frames per second) are stretched to fit.
+- **Differences that change along the video**, for example because a moment was cut or added, are followed: it listens at a few more places and moves every line by what fits there.
 - **Leaves the file alone when it isn't sure.** The video is then listed in the settings, where an administrator can match a line by hand.
 - **Undo.** Every original is kept. The person who asked for a fix, and administrators, can undo it.
 
 ## What it can't do
 
 - Picture subtitles (Blu-ray PGS, DVD VobSub) have no text times to change.
-- Subtitles for another cut of the video, with scenes added or removed, need more than one shift. The plugin says so and changes nothing.
+- Subtitles for a very different cut of the video, such as an extended edition with lines this video doesn't have, can't be fitted. The plugin says so and changes nothing. If the subtitles are in another language than the audio, it can only follow one shift or another film speed.
 - The option shows in Jellyfin's web client and in apps built on it. Other apps don't load it, but they do play the fixed subtitles.
 - Automatic fixing needs Jellyfin on Linux (x64 or arm64), which includes the Docker image. On other systems the plugin loads, but only shifting by hand is available.
 
@@ -43,7 +44,7 @@ Start the video again after a fix; a player that is already open keeps the old t
 
 In **Sync now**, search for a show and press **Sync all episodes**, or **Seasons** to pick one season or episode. **Sync everything** checks every movie and episode.
 
-- Subtitles are checked one at a time. The tab shows how far it is, and **Stop** ends it. After a restart of Jellyfin it carries on where it was.
+- Subtitles are checked one at a time. The tab shows how far it is and whether the graphics card or the processor recognizes the words, and **Stop** ends it. After a restart of Jellyfin it carries on where it was.
 - It waits while someone is watching (you can turn that off), and fixes that people ask for are done in between.
 - Nobody looks at each result, so it's more careful than a single fix: subtitles that are less than a second off are left alone, and so are ones you matched by hand and forced subtitles.
 - Subtitles inside the videos are skipped unless you tick the option. They're nearly always right, and getting them out means reading each whole video.

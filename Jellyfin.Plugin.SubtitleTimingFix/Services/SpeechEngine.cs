@@ -62,6 +62,9 @@ public sealed class SpeechEngine : IDisposable
     /// <summary>Gets or sets a value indicating whether graphics drivers may be loaded at all. Only counts before the first use.</summary>
     public static bool AllowGpu { get; set; } = true;
 
+    /// <summary>What is being done now: voices (find where people talk, always on the processor), gpu or cpu (recognize words there), or null.</summary>
+    public static string? Doing { get; set; }
+
     /// <summary>Gets a value indicating whether the engine was loaded with Vulkan, so a graphics card can be used.</summary>
     public static bool GpuFound { get; private set; }
 
@@ -73,7 +76,10 @@ public sealed class SpeechEngine : IDisposable
 
     /// <summary>When someone speaks, in seconds from the start of the samples.</summary>
     public IReadOnlyList<Speech> FindSpeech(float[] samples)
-        => _detector.DetectSpeech(samples).Select(s => new Speech(s.Start.TotalSeconds, s.End.TotalSeconds)).ToList();
+    {
+        Doing = "voices";
+        return _detector.DetectSpeech(samples).Select(s => new Speech(s.Start.TotalSeconds, s.End.TotalSeconds)).ToList();
+    }
 
     /// <summary>What is said, with the time of every word in seconds from the start of the samples.</summary>
     /// <param name="samples">At most 30 seconds of audio.</param>
@@ -82,6 +88,7 @@ public sealed class SpeechEngine : IDisposable
     public async Task<IReadOnlyList<HeardWord>> ReadAsync(ReadOnlyMemory<float> samples, string language, CancellationToken cancellationToken)
     {
         _expectGpu = _useGpu;
+        Doing = _useGpu && GpuFound ? "gpu" : "cpu";
         _words ??= WhisperFactory.FromPath(
             _modelPath ?? throw new InvalidOperationException("No speech model."),
             new WhisperFactoryOptions { UseGpu = _useGpu, UseDtwTimeStamps = true, HeadsPreset = _heads });

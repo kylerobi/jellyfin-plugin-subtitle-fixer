@@ -122,6 +122,7 @@ public sealed class BulkSync(
                     SecondsLeft = c.Listened >= 5 && c.Position > 0 ? (double?)(c.Seconds / c.Position * (c.Total - c.Position)) : null
                 },
                 Waiting = _saved.Waiting.Select(w => w.Name),
+                Using = queue.Using(),
                 New = _new.Count,
                 NewDoing = c is null ? _doing : null,
                 Last = _saved.Last is not { } l ? null : new { l.Request.Name, l.Total, l.Position, l.Moved, l.OnTime, l.NoMatch, l.Skipped, l.Problems, l.Finished, l.Stopped }

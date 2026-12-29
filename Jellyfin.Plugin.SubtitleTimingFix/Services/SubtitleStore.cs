@@ -39,7 +39,8 @@ public sealed record Track(Video Item, MediaSourceInfo Source, MediaStream Strea
 /// <summary>A subtitle file this plugin changed.</summary>
 public sealed record Change(
     Guid Id, Guid ItemId, string Title, string TrackName, string Path, bool Created, string? LinkTarget, string Written,
-    double Scale, double Offset, bool ByWords, bool ByHand, Guid UserId, DateTime When, Guid? SyncId = null, string? SyncName = null);
+    double Scale, double Offset, bool ByWords, bool ByHand, Guid UserId, DateTime When, Guid? SyncId = null, string? SyncName = null,
+    double? OffsetEnd = null);
 
 /// <summary>A track that couldn't be matched, for an administrator to do by hand.</summary>
 public sealed record Failure(string Key, Guid ItemId, string Title, string TrackName, string Reason, DateTime When);
@@ -116,7 +117,8 @@ public sealed class SubtitleStore(
     /// <summary>Writes the moved subtitles. An external file is replaced; embedded ones get a new file, since the video isn't touched.</summary>
     public async Task<Change> SaveAsync(Track track, byte[] original, Alignment alignment, bool byHand, Guid userId, CancellationToken cancellationToken, SyncRequest? sync = null)
     {
-        var moved = SubtitleDocument.Parse(original).Retime(alignment.Scale, alignment.Offset);
+        var document = SubtitleDocument.Parse(original);
+        var moved = document.Retime(alignment.Apply);
         var path = track.Stream.IsExternal ? track.Stream.Path : NewFilePath(track);
         var id = Guid.NewGuid();
         var created = !File.Exists(path);
@@ -129,7 +131,8 @@ public sealed class SubtitleStore(
         }
 
         var change = new Change(
-            id, track.Item.Id, track.Title, track.Name, path, created, link, Hash(moved), alignment.Scale, alignment.Offset, alignment.ByWords, byHand, userId, DateTime.UtcNow, sync is null || sync.Id == Guid.Empty ? null : sync.Id, sync?.Name);
+            id, track.Item.Id, track.Title, track.Name, path, created, link, Hash(moved), alignment.Scale, alignment.Points is null ? alignment.Offset : alignment.Off(document.Cues[0].Start), alignment.ByWords, byHand, userId, DateTime.UtcNow, sync is null || sync.Id == Guid.Empty ? null : sync.Id, sync?.Name,
+            alignment.Points is null ? null : alignment.Off(document.Cues[^1].Start));
         try
         {
             Replace(path, moved);
@@ -157,7 +160,7 @@ public sealed class SubtitleStore(
 
         Written?.Invoke(path);
         Refresh(track.Item);
-        logger.LogInformation("Moved subtitles of {Title} ({Track}) by {Offset:0.00} s, speed x{Scale:0.#####}: {Path}", track.Title, track.Name, alignment.Offset, alignment.Scale, path);
+        logger.LogInformation("Moved subtitles of {Title} ({Track}) by {Offset:0.00} s, speed x{Scale:0.#####}, {Points} points: {Path}", track.Title, track.Name, change.Offset, alignment.Scale, alignment.Points?.Count ?? 1, path);
         return change;
     }
 

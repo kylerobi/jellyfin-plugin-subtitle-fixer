@@ -111,7 +111,9 @@ public static class TextMatcher
         }
 
         // Lines whose first word was heard give the exact time; the rest only an estimate.
+        // A line that starts with a sound can appear well before its first word, so those only count when there's little else.
         var exact = new List<double>();
+        var early = new List<double>();
         foreach (var run in chosen)
         {
             for (var k = 0; k < run.Length; k++)
@@ -119,9 +121,14 @@ public static class TextMatcher
                 var s = said[run.SaidAt + k];
                 if (s.InCue == 0)
                 {
-                    exact.Add(heard[run.HeardAt + k].Start - cues[s.Cue].Start);
+                    (cues[s.Cue].SoundFirst ? early : exact).Add(heard[run.HeardAt + k].Start - cues[s.Cue].Start);
                 }
             }
+        }
+
+        if (exact.Count < 2)
+        {
+            exact.AddRange(early);
         }
 
         if (exact.Count < 2)

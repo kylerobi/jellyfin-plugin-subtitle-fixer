@@ -9,7 +9,8 @@ namespace Jellyfin.Plugin.SubtitleTimingFix.Timing;
 /// <param name="End">When it goes away.</param>
 /// <param name="Text">What it says, without styling.</param>
 /// <param name="Spoken">False for signs, songs and sound descriptions, which don't follow the dialogue.</param>
-public sealed record Cue(double Start, double End, string Text, bool Spoken);
+/// <param name="SoundFirst">Starts with a sound or a name in brackets ("[sighs] Come in"), so the words may come later than the line.</param>
+public sealed record Cue(double Start, double End, string Text, bool Spoken, bool SoundFirst = false);
 
 /// <summary>
 /// A text subtitle file (SRT, WebVTT, ASS or SSA) whose times can be moved. Only the times are rewritten: every other byte
@@ -73,14 +74,17 @@ public sealed partial class SubtitleDocument
     }
 
     /// <summary>The file with every time changed to <c>time * scale + offset</c>. Times before zero become zero.</summary>
-    public byte[] Retime(double scale, double offset)
+    public byte[] Retime(double scale, double offset) => Retime(t => (t * scale) + offset);
+
+    /// <summary>The file with every time changed. Times before zero become zero.</summary>
+    public byte[] Retime(Func<double, double> change)
     {
         var sb = new StringBuilder(_raw.Length + 64);
         var at = 0;
         foreach (var stamp in _stamps)
         {
             sb.Append(_raw, at, stamp.Index - at);
-            sb.Append(Format(_raw.AsSpan(stamp.Index, stamp.Length), Math.Max(0, (stamp.Seconds * scale) + offset)));
+            sb.Append(Format(_raw.AsSpan(stamp.Index, stamp.Length), Math.Max(0, change(stamp.Seconds))));
             at = stamp.Index + stamp.Length;
         }
 
@@ -226,7 +230,7 @@ public sealed partial class SubtitleDocument
         var music = plain.Contains('♪', StringComparison.Ordinal) || plain.Contains('♫', StringComparison.Ordinal) || plain.StartsWith('#');
         var said = SpeakerName().Replace(Described().Replace(plain, " "), string.Empty).Trim();
         var spoken = !sign && !music && said.Any(char.IsLetterOrDigit);
-        _cues.Add(new Cue(start, end, spoken ? said : plain, spoken));
+        _cues.Add(new Cue(start, end, spoken ? said : plain, spoken, plain.TrimStart('-', '–', ' ') is ['[' or '(' or '（' or '【', ..]));
     }
 
     /// <summary>The bytes behind a piece of the file as readable text.</summary>

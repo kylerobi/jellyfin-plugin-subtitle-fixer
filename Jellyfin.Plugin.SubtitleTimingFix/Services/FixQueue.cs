@@ -140,6 +140,7 @@ public sealed class FixQueue(
         finally
         {
             job.Finished = DateTime.UtcNow;
+            SpeechEngine.Doing = null;
             _one.Release();
         }
     }
@@ -183,7 +184,7 @@ public sealed class FixQueue(
             alignment = await AlignAsync(cues, request, model, cancellationToken).ConfigureAwait(false);
         }
 
-        if (alignment.Scale == 1 && Math.Abs(alignment.Offset) < 0.15)
+        if (alignment.Points is null && alignment.Scale == 1 && Math.Abs(alignment.Offset) < 0.15)
         {
             job.Message = "These subtitles are already on time, so nothing was changed.";
             store.RemoveFailure(track.Key);
@@ -224,7 +225,7 @@ public sealed class FixQueue(
             }
 
             // The biggest difference anywhere in the video, because another speed can be right in one place.
-            var most = Math.Max(Math.Abs(Off(alignment, cues[0].Start)), Math.Abs(Off(alignment, cues[^1].Start)));
+            var most = cues.Max(c => Math.Abs(alignment.Off(c.Start)));
             if (most < BulkSync.Least)
             {
                 store.RemoveFailure(track.Key);
@@ -255,11 +256,10 @@ public sealed class FixQueue(
         }
         finally
         {
+            SpeechEngine.Doing = null;
             _one.Release();
         }
     }
-
-    private static double Off(Alignment alignment, double time) => (time * alignment.Scale) + alignment.Offset - time;
 
     private async Task<(byte[] Original, IReadOnlyList<Cue> Cues, AlignRequest Request)> PrepareAsync(Track track, bool many, CancellationToken cancellationToken)
     {
@@ -275,6 +275,27 @@ public sealed class FixQueue(
             (start, length, token) => audio.SamplesAsync(track.Source.Path, track.IndexInFile(voice), start, length, token),
             many);
         return (original, cues, request);
+    }
+
+    /// <summary>What turns speech into text, and what is busy right now, for the settings page.</summary>
+    public object Using()
+    {
+        var setting = Plugin.Instance?.Configuration.Processor;
+        var speed = gpu.Read();
+        var known = SpeechEngine.GpuFound || SpeechEngine.NoGpu || setting == "cpu" || speed.GpuProblem is not null;
+        bool? card = known ? SpeechEngine.GpuFound && gpu.UseGpu() : null;
+        return new
+        {
+            Gpu = card,
+            Why = card switch
+            {
+                null => "Which one is known after the first check since Jellyfin started.",
+                true => setting == "gpu" ? "As chosen in Settings." : speed.Cpu is null ? "It's compared with the processor after the first fix." : "It's the faster one on this server.",
+                false => setting == "cpu" ? "As chosen in Settings."
+                    : speed.GpuProblem ?? (SpeechEngine.NoGpu ? "No graphics card that can do this was found." : "It's the faster one on this server.")
+            },
+            SpeechEngine.Doing
+        };
     }
 
     private async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, string? model, CancellationToken cancellationToken)
@@ -368,6 +389,7 @@ public sealed class FixQueue(
         }
         finally
         {
+            SpeechEngine.Doing = null;
             _one.Release();
         }
     }
@@ -450,8 +472,11 @@ public sealed class FixQueue(
 
     public static string Describe(Change change)
     {
+        static string By(double offset) => $"{Math.Abs(offset).ToString("0.0", CultureInfo.InvariantCulture)} seconds {(offset > 0 ? "later" : "earlier")}";
         var offset = Math.Abs(change.Offset).ToString("0.0", CultureInfo.InvariantCulture);
-        var moved = change.Scale == 1
+        var moved = change.OffsetEnd is { } end
+            ? $"Moved {By(change.Offset)} at the start and {By(end)} at the end, with the lines in between matched along the way."
+            : change.Scale == 1
             ? $"Moved {offset} seconds {(change.Offset > 0 ? "later" : "earlier")}."
             : $"Changed the speed to match this video and moved {offset} seconds {(change.Offset > 0 ? "later" : "earlier")}.";
         return moved + (change.Created

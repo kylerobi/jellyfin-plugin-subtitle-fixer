@@ -66,6 +66,7 @@
                     <div id="ProgressNext" class="stf-small"></div>
                 </div>
 
+                <div class="stf-small" style="margin-top:1em"><b id="UsingName"></b> <span id="UsingWhy"></span><div id="UsingNow"></div></div>
                 <div id="NewState" class="stf-small" style="margin-top:.6em" role="status"></div>
                 <div style="margin-top:1em">
                     <label for="Search" class="stf-small">Find a show, episode or movie</label>
@@ -409,6 +410,12 @@
                         $('ProgressCounts').textContent = counts(l);
                     }
                     $('ProgressDoing').textContent = c && c.Doing ? c.Doing : '';
+                    var u = s.Using;
+                    $('UsingName').textContent = 'Words are recognized on: ' + (u.Gpu ? 'graphics card (GPU).' : u.Gpu === false ? 'processor (CPU).' : 'graphics card or processor.');
+                    $('UsingWhy').textContent = u.Why;
+                    $('UsingNow').textContent = u.Doing === 'gpu' ? 'Now: recognizing words on the GPU.'
+                        : u.Doing === 'cpu' ? 'Now: recognizing words on the CPU.'
+                        : u.Doing ? 'Now: finding where people talk. This small step always runs on the CPU.' : '';
                     $('NewState').textContent = s.NewDoing ? 'Checking a new video: ' + s.NewDoing : s.New ? plural(s.New, 'new video') + ' waiting to be checked.' : '';
                     $('ProgressNext').textContent = s.Waiting.length ? 'Next: ' + s.Waiting.join(', ') : '';
                     if (!running && (s.New || s.NewDoing)) syncTimer = setTimeout(loadSync, 10000);
@@ -502,6 +509,7 @@
                 box.textContent = 'Starting…';
                 function follow(job) {
                     box.textContent = job.Message;
+                    loadSync();
                     if (job.State === 'done' || job.State === 'failed') return loadStatus();
                     if (!page.isConnected) return null;
                     return new Promise(function (go) { setTimeout(go, 1000); }).then(function () { return call('GET', 'Jobs/' + job.Id); }).then(follow);
