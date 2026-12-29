@@ -66,6 +66,7 @@ public sealed class SubtitleStore(
 {
     private const int Kept = 1000;
     private const int KeptChanges = 2000;
+    private DateTime _lookedForDeleted;
     private readonly Lock _lock = new();
     private readonly SemaphoreSlim _refresh = new(1, 1);
     private State? _state;
@@ -319,6 +320,37 @@ public sealed class SubtitleStore(
         lock (_lock)
         {
             return Load().Failures.AsEnumerable().Reverse().ToList();
+        }
+    }
+
+    /// <summary>Takes subtitles off the list that were deleted since, or whose video was.</summary>
+    public void ForgetDeleted()
+    {
+        if (DateTime.UtcNow - _lookedForDeleted < TimeSpan.FromMinutes(1))
+        {
+            return; // the settings page asks every second or so
+        }
+
+        _lookedForDeleted = DateTime.UtcNow;
+        var gone = Failures().Where(f =>
+        {
+            if (library.GetItemById(f.ItemId) is null)
+            {
+                return true;
+            }
+
+            // Not when the folder is missing too: then the drive may only be away for a moment.
+            var file = f.Key.Split('/', 3)[^1];
+            return System.IO.Path.IsPathRooted(file) && !File.Exists(file) && Directory.Exists(System.IO.Path.GetDirectoryName(file));
+        }).Select(f => f.Key).ToHashSet();
+        if (gone.Count > 0)
+        {
+            lock (_lock)
+            {
+                var state = Load();
+                state.Failures.RemoveAll(f => gone.Contains(f.Key));
+                Save(state);
+            }
         }
     }
 

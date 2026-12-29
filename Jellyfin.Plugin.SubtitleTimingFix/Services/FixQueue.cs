@@ -195,6 +195,7 @@ public sealed class FixQueue(
                 return;
             }
 
+            store.ForgetDeleted();
             var failures = store.Failures();
             Retry?.Dispose();
             Retry = new RetryRun(failures.Count);
