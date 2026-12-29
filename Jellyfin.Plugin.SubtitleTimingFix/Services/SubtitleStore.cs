@@ -67,6 +67,7 @@ public sealed class SubtitleStore(
     private const int Kept = 1000;
     private const int KeptChanges = 2000;
     private DateTime _lookedForDeleted;
+    private Task _looking = Task.CompletedTask;
     private readonly Lock _lock = new();
     private readonly SemaphoreSlim _refresh = new(1, 1);
     private State? _state;
@@ -324,14 +325,23 @@ public sealed class SubtitleStore(
     }
 
     /// <summary>Takes subtitles off the list that were deleted since, or whose video was.</summary>
-    public void ForgetDeleted()
+    /// <returns>Ends when done. In the background, because a slow or sleeping drive can take seconds.</returns>
+    public Task ForgetDeleted()
     {
-        if (DateTime.UtcNow - _lookedForDeleted < TimeSpan.FromMinutes(1))
+        lock (_lock)
         {
-            return; // the settings page asks every second or so
-        }
+            if (_looking.IsCompleted && DateTime.UtcNow - _lookedForDeleted > TimeSpan.FromMinutes(1))
+            {
+                _lookedForDeleted = DateTime.UtcNow; // the settings page asks every second or so
+                _looking = Task.Run(LookForDeleted);
+            }
 
-        _lookedForDeleted = DateTime.UtcNow;
+            return _looking;
+        }
+    }
+
+    private void LookForDeleted()
+    {
         var gone = Failures().Where(f =>
         {
             if (library.GetItemById(f.ItemId) is null)

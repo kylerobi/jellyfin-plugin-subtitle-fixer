@@ -114,7 +114,7 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
         Response.Headers.CacheControl = "no-store";
         var model = ModelStore.Chosen;
         var speed = gpu.Read();
-        store.ForgetDeleted();
+        var looking = store.ForgetDeleted();
         return Ok(new
         {
             SpeechEngine.Supported,
@@ -122,6 +122,7 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
             Speed = new { speed.Gpu, speed.Cpu, speed.GpuProblem, SpeechEngine.NoGpu },
             Together = queue.TogetherInfo(),
             Failures = store.Failures(),
+            Looking = !looking.IsCompleted,
             Retry = queue.Retry is { } r ? new { r.Total, r.Done, r.Fixed, r.Running, r.Stopped } : null
         });
     }
