@@ -55,6 +55,10 @@ In **Sync now**, search for a show and press **Sync all episodes**, or **Seasons
 - The next sync only checks subtitles that are new or changed, unless you tick **Check ones again that were checked before**.
 - **History** lists everything that was moved. **Undo all** puts back the originals of a whole sync, as far as they're still kept: the newest 2,000 fixes, for 30 days unless you change it.
 
+### In Jellyfin's tasks
+
+While a sync or **Try all again** runs, it's also shown under Jellyfin's running tasks, with its progress and a stop button. In **Dashboard → Scheduled Tasks** you can start **Sync subtitles** yourself or give it a schedule: it carries on with a stopped sync, or checks everything that is new or changed.
+
 ### Forced subtitles
 
 Forced subtitles only have the few lines spoken in another language. That's usually too little to match by listening, so the plugin looks for the same lines in the video's **full subtitles in the same language**. It matches those to the audio and puts the forced lines at the same places.
