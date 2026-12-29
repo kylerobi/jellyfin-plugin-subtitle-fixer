@@ -744,7 +744,7 @@ public sealed class BulkSync(
     {
         var listened = false;
         var watch = new System.Diagnostics.Stopwatch();
-        foreach (var track in store.Tracks(video).Where(t => (t.Stream.IsExternal || sync.Request.Embedded) && !t.Stream.IsForced && queue.IsWanted(t)).ToList())
+        foreach (var track in store.Tracks(video).Where(t => (t.Stream.IsExternal || sync.Request.Embedded) && queue.IsWanted(t)).ToList())
         {
             lock (files)
             {
@@ -789,7 +789,8 @@ public sealed class BulkSync(
                     default: s.Problems++; break;
                 }
             });
-            if (outcome != FixOutcome.Problem)
+            // Forced ones can be matched as soon as there are full subtitles, so those are tried again.
+            if (outcome != FixOutcome.Problem && !(outcome == FixOutcome.NoMatch && track.Stream.IsForced))
             {
                 lock (_lock)
                 {

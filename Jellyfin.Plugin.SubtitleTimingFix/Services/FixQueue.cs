@@ -206,7 +206,7 @@ public sealed class FixQueue(
         Alignment alignment;
         try
         {
-            alignment = await AlignAsync(cues, request, model, false, cancellationToken).ConfigureAwait(false);
+            alignment = await AlignTrackAsync(track, cues, request, model, false, true, cancellationToken).ConfigureAwait(false);
         }
         catch (NoMatchException) when (model is null && download is not null)
         {
@@ -225,7 +225,7 @@ public sealed class FixQueue(
             }
 
             job.Message = "Listening to the audio…";
-            alignment = await AlignAsync(cues, request, model, false, cancellationToken).ConfigureAwait(false);
+            alignment = await AlignTrackAsync(track, cues, request, model, false, true, cancellationToken).ConfigureAwait(false);
         }
 
         if (alignment.Points is null && alignment.Scale == 1 && Math.Abs(alignment.Offset) < 0.15)
@@ -263,7 +263,7 @@ public sealed class FixQueue(
             var (original, cues, request) = await PrepareAsync(track, true, limit.Token).ConfigureAwait(false);
             var path = ModelStore.PathOf(ModelStore.Chosen);
             var model = request.CompareWords && File.Exists(path) ? path : null;
-            var alignment = await AlignAsync(cues, request, model, true, limit.Token).ConfigureAwait(false);
+            var alignment = await AlignTrackAsync(track, cues, request, model, true, sync.Embedded, limit.Token).ConfigureAwait(false);
             if (model is not null && gpu.ShouldCompare() && Interlocked.Exchange(ref _comparing, 1) == 0)
             {
                 _ = Task.Run(() => CompareAsync(request, cues, model, lifetime.ApplicationStopping), CancellationToken.None);
@@ -287,7 +287,11 @@ public sealed class FixQueue(
         catch (NoMatchException ex)
         {
             logger.LogInformation("No match for {Title} ({Track}): {Reason}", track.Title, track.Name, ex.Message);
-            store.AddFailure(track, ex.Message);
+            if (!track.Stream.IsForced)
+            {
+                store.AddFailure(track, ex.Message); // forced ones would fill the list, and are rarely worth the work
+            }
+
             return FixOutcome.NoMatch;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -336,6 +340,67 @@ public sealed class FixQueue(
             },
             SpeechEngine.Doing
         };
+    }
+
+    /// <summary>Forced subtitles only have the lines in another language. Those are too few to go by, so the full subtitles help.</summary>
+    /// <param name="track">The subtitles to move.</param>
+    /// <param name="cues">Their lines.</param>
+    /// <param name="request">About the video.</param>
+    /// <param name="model">The speech model, or null when it isn't there or can't help.</param>
+    /// <param name="share">Whether to share the processor with other checks.</param>
+    /// <param name="embedded">Whether full subtitles inside the video may be used, which means reading the whole video.</param>
+    /// <param name="cancellationToken">Stops it.</param>
+    private async Task<Alignment> AlignTrackAsync(Track track, IReadOnlyList<Cue> cues, AlignRequest request, string? model, bool share, bool embedded, CancellationToken cancellationToken)
+    {
+        if (!track.Stream.IsForced)
+        {
+            return await AlignAsync(cues, request, model, share, cancellationToken).ConfigureAwait(false);
+        }
+
+        var language = Code(track.Stream.Language);
+        var full = store.Tracks(track.Item)
+            .Where(t => t.Source.Id == track.Source.Id && t.Id != track.Id && !t.Stream.IsForced && Code(t.Stream.Language) == language && (t.Stream.IsExternal || embedded))
+            .OrderByDescending(t => t.Stream.IsExternal)
+            .ThenBy(t => t.Stream.IsHearingImpaired)
+            .Take(3).ToList();
+        foreach (var other in full)
+        {
+            Alignment? found;
+            try
+            {
+                var lines = SubtitleDocument.Parse(await store.ReadAsync(other, cancellationToken).ConfigureAwait(false)).Cues;
+                if (lines.Count <= cues.Count || LineMatcher.Find(cues, lines, t => t) is null)
+                {
+                    continue; // costs nothing, unlike listening
+                }
+
+                // The full subtitles can be off themselves.
+                var right = await AlignAsync(lines, request, model, share, cancellationToken).ConfigureAwait(false);
+                found = LineMatcher.Find(cues, lines, right.Apply);
+            }
+            catch (Exception ex) when (ex is NoMatchException or FormatException or IOException)
+            {
+                logger.LogInformation("{Name} can't help with the forced subtitles of {Title}: {Reason}", other.Name, track.Title, ex.Message);
+                continue;
+            }
+
+            if (found is not null)
+            {
+                logger.LogInformation("The forced subtitles of {Title} follow {Name}", track.Title, other.Name);
+                return found;
+            }
+        }
+
+        try
+        {
+            return await AlignAsync(cues, request, model, share, cancellationToken).ConfigureAwait(false);
+        }
+        catch (NoMatchException)
+        {
+            throw new NoMatchException(full.Count == 0
+                ? "Forced subtitles have too few lines to match by listening. Add full subtitles in the same language, and try again: the plugin then uses those."
+                : "These forced subtitles have too few lines to match by listening, and the full subtitles of this video don't have the same lines or couldn't be matched either.");
+        }
     }
 
     private async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, string? model, bool share, CancellationToken cancellationToken)
