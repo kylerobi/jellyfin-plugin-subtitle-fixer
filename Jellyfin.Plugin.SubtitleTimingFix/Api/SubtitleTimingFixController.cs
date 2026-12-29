@@ -11,7 +11,7 @@ namespace Jellyfin.Plugin.SubtitleTimingFix.Api;
 [ApiController]
 [Authorize]
 [Route("SubtitleTimingFix")]
-public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, AudioReader audio, ModelStore models, GpuChoice gpu, BulkSync sync) : ControllerBase
+public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, AudioReader audio, ModelStore models, GpuChoice gpu, BulkSync sync, EpisodeMover mover) : ControllerBase
 {
     private const string Admin = "RequiresElevation";
 
@@ -22,6 +22,9 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
     public sealed record MoveBody([Required] string Id, [Range(0.8, 1.25)] double Scale, [Range(-7200, 7200)] double Offset);
 
     public sealed record KeyBody([Required] string Key);
+
+    /// <summary>One subtitle file from the list, or all that can be moved when there's no key.</summary>
+    public sealed record FailureBody(string? Key);
 
     /// <summary>What to sync: a series or season, or everything when All is set.</summary>
     public sealed record SyncBody(Guid? ItemId, bool All, bool Embedded, bool Again, bool Wait = true);
@@ -124,7 +127,8 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
             Together = queue.TogetherInfo(),
             Failures = store.Failures(),
             Looking = !looking.IsCompleted,
-            Retry = queue.Retry is { } r ? new { r.Total, r.Done, r.Fixed, r.Running, r.Stopped } : null
+            Retry = queue.Retry is { } r ? new { r.Total, r.Done, r.Fixed, r.Running, r.Stopped } : null,
+            Moving = mover.State
         });
     }
 
@@ -175,7 +179,7 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
             Total = found.Count,
             KeepDays = Plugin.Instance?.Configuration.KeepDays ?? 0,
             Megabytes = Math.Round(store.OriginalsSize() / 1e6, 1),
-            Syncs = all.Where(c => c.SyncId is not null).GroupBy(c => c.SyncId).Take(20).Select(g => new { Id = g.Key, Name = g.First().SyncName, Count = g.Count(), g.First().When }),
+            Syncs = all.Where(c => c.SyncId is not null).GroupBy(c => c.SyncId).Take(20).Select(g => new { Id = g.Key, Name = g.First().SyncName, Count = g.Count(), g.First().When, Move = g.Any(c => c.Note is not null) }),
             Changes = found.Skip(start).Take(100).Select(c => new { c.Id, c.ItemId, c.Path, c.Title, c.TrackName, c.ByHand, New = c.SyncName is not null && c.SyncId is null, c.When, c.Deleted, Message = FixQueue.DescribeMove(c) })
         });
     }
@@ -374,6 +378,10 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
 
     /// <summary>Deletes all subtitle files in the list that belong to another video.</summary>
     [Authorize(Policy = Admin)]
+    [HttpPost("Admin/Failures/Move")]
+    public ActionResult MoveToEpisode([FromBody] FailureBody? body)
+        => mover.Start(body?.Key, UserId ?? Guid.Empty) ? NoContent() : Conflict(new { Message = "Subtitles are being moved already. Try again in a moment." });
+
     [HttpPost("Admin/Failures/DeleteWrong")]
     public ActionResult DeleteWrong()
     {

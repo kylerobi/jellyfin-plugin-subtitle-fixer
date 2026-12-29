@@ -105,6 +105,10 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
 
     private readonly List<(IReadOnlyList<HeardWord> Words, float[] Clip)> _missing = [];
     private bool _recognized;
+
+    /// <summary>Whether part of the video didn't fit what the speech pattern found.</summary>
+    private bool _disagree;
+
     private double _heard;
 
     public async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, CancellationToken cancellationToken)
@@ -142,7 +146,8 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
         {
             try
             {
-                return await BySpeechAsync(spoken, request, cancellationToken).ConfigureAwait(false);
+                var fits = await BySpeechAsync(spoken, request, cancellationToken).ConfigureAwait(false);
+                return (_disagree ? await InStretchesAsync(spoken, request, cancellationToken).ConfigureAwait(false) : null) ?? fits;
             }
             catch (NoMatchException) when (request.CompareWords && engine.CanRead)
             {
@@ -150,9 +155,13 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
                 {
                     return found;
                 }
-
-                throw;
             }
+            catch (NoMatchException)
+            {
+                // Only the last way is left.
+            }
+
+            return await InStretchesAsync(spoken, request, cancellationToken).ConfigureAwait(false) ?? throw new NoMatchException(Unmatched);
         }
 
         if (request.CompareWords && engine.CanRead)
@@ -164,7 +173,80 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
             }
         }
 
-        return await BySpeechAsync(spoken, request, cancellationToken).ConfigureAwait(false);
+        Alignment? same = null;
+        try
+        {
+            same = await BySpeechAsync(spoken, request, cancellationToken).ConfigureAwait(false);
+            if (!_disagree)
+            {
+                return same;
+            }
+        }
+        catch (NoMatchException)
+        {
+            // Not with the same difference all along.
+        }
+
+        return await InStretchesAsync(spoken, request, cancellationToken).ConfigureAwait(false) ?? same ?? throw new NoMatchException(Unmatched);
+    }
+
+    /// <summary>
+    /// By the speech pattern when the difference jumps, as when the subtitles were made for a version with other scenes or breaks.
+    /// Looks for voices in the whole video, which costs little, unless many words were clear and none was in the subtitles.
+    /// </summary>
+    private async Task<Alignment?> InStretchesAsync(List<Cue> cues, AlignRequest request, CancellationToken cancellationToken)
+    {
+        const double Part = 240;
+        var length = request.Duration > 0 ? request.Duration : cues[^1].End + 60;
+        if (cues.Count < 2 * MinLines || length is < 600 or > 4 * 3600 || (request.SameLanguage && _missing.Count >= 3))
+        {
+            return null;
+        }
+
+        var parts = new List<Listened>();
+        for (var start = 0.0; start < length - 10; start += Part)
+        {
+            var samples = await request.ReadAudio(start, Math.Min(Part, length - start), cancellationToken).ConfigureAwait(false);
+            _heard += samples.Length / (double)SpeechEngine.SampleRate;
+            if (samples.Length > 10 * SpeechEngine.SampleRate)
+            {
+                parts.Add(new Listened(start, samples.Length / (double)SpeechEngine.SampleRate, engine.FindSpeech(samples).Select(s => new Speech(s.Start + start, s.End + start)).ToList()));
+            }
+        }
+
+        if (parts.Count == 0 || SpeechTimer.AcrossJumps(parts, cues, 120, log) is not { } stretches)
+        {
+            return null;
+        }
+
+        var shifts = new List<ShiftPoint> { new(0, stretches[0].Offset) };
+        var extra = 0;
+        for (var i = 1; i < stretches.Count; i++)
+        {
+            // Which minute it is in is known, give or take one; the exact place is between two lines.
+            var (a, b) = (stretches[i - 1], stretches[i]);
+            var from = Math.Max(shifts[^1].Time, a.To - Math.Max(a.Offset, b.Offset) - 100);
+            var to = a.To - Math.Min(a.Offset, b.Offset) + 100;
+            var inside = cues.Where(c => c.Start >= from && c.Start <= to).ToList();
+            if (inside.Count < 2)
+            {
+                // Nothing is said around there, so any moment is right.
+                shifts.Add(new ShiftPoint(from + 0.001, a.Offset));
+                shifts.Add(new ShiftPoint(from + 0.002, b.Offset));
+                continue;
+            }
+
+            if (await JumpAsync(inside, a.Offset, b.Offset, request, cancellationToken).ConfigureAwait(false) is not var (last, next, between) || (extra += between) > cues.Count * MostExtra)
+            {
+                return null;
+            }
+
+            log?.Invoke(FormattableString.Invariant($"Jumps {b.Offset - a.Offset:+0.00;-0.00} s between {last.End:0.0} and {next.Start:0.0} s, {between} lines too many"));
+            shifts.Add(new ShiftPoint(last.End, a.Offset));
+            shifts.Add(new ShiftPoint(Math.Max(next.Start, last.End + 0.001), b.Offset));
+        }
+
+        return new Alignment(1, stretches[0].Offset, false, _heard, shifts);
     }
 
     private async Task<Alignment?> ByWordsAsync(List<Cue> cues, AlignRequest request, CancellationToken cancellationToken)
@@ -368,27 +450,16 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
         var unclear = new List<double>();
         foreach (var time in times)
         {
-            // Checking for voices costs almost nothing, so use it to pick the half minute with the most talking.
-            var from = Clamp(look == 150 ? time - 15 : time - (look / 2), request.Duration - look);
-            var samples = await request.ReadAudio(from, look, cancellationToken).ConfigureAwait(false);
-            var speech = engine.FindSpeech(samples);
-            if (speech.Count == 0)
+            if (await MostTalkAsync(engine, request, look == 150 ? time - 15 : time - (look / 2), look, cancellationToken).ConfigureAwait(false) is not var (at, clip)
+                || unclear.Any(t => Math.Abs(t - at) < 10))
             {
                 continue;
             }
 
-            var at = speech.Select(s => Math.Max(0, s.Start - 0.4)).MaxBy(t => speech.Sum(s => Math.Max(0, Math.Min(s.End, t + Clip) - Math.Max(s.Start, t))));
-            if (unclear.Any(t => Math.Abs(t - from - at) < 10))
-            {
-                continue;
-            }
-
-            var begin = (int)(at * SpeechEngine.SampleRate);
-            var clip = samples.AsMemory(begin, Math.Min(samples.Length - begin, (int)(Clip * SpeechEngine.SampleRate)));
-            var words = await engine.ReadAsync(clip, request.SpeechLanguage, cancellationToken).ConfigureAwait(false);
+            var words = await WordsAsync(engine, request, at, clip, cancellationToken).ConfigureAwait(false);
             _heard += Clip;
-            var match = TextMatcher.Find(words.Select(w => w with { Start = w.Start + from + at }).ToList(), cues);
-            log?.Invoke(FormattableString.Invariant($"Listened at {from + at:0} s: {words.Count} words, ") + (match is null ? "no clear match" : FormattableString.Invariant($"{match.Lines} lines, {match.Offset:+0.00;-0.00} s")));
+            var match = TextMatcher.Find(words, cues);
+            log?.Invoke(FormattableString.Invariant($"Listened at {at:0} s: {words.Count} words, ") + (match is null ? "no clear match" : FormattableString.Invariant($"{match.Lines} lines, {match.Offset:+0.00;-0.00} s")));
             _recognized |= match is not null;
             if (match is null && words.Count >= Clearly)
             {
@@ -400,11 +471,42 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
                 return match;
             }
 
-            unclear.Add(from + at);
+            unclear.Add(at);
         }
 
         return null;
     }
+
+    /// <summary>What is said around a time in the video, with times in the video. Empty when nobody talks clearly there.</summary>
+    public static async Task<IReadOnlyList<HeardWord>> HearAsync(SpeechEngine engine, AlignRequest request, double time, CancellationToken cancellationToken)
+    {
+        if (await MostTalkAsync(engine, request, time, 150, cancellationToken).ConfigureAwait(false) is not var (at, clip))
+        {
+            return [];
+        }
+
+        var words = await WordsAsync(engine, request, at, clip, cancellationToken).ConfigureAwait(false);
+        return words.Count >= Clearly ? words : [];
+    }
+
+    /// <summary>The half minute with the most talking. Checking for voices costs almost nothing.</summary>
+    private static async Task<(double At, Memory<float> Clip)?> MostTalkAsync(SpeechEngine engine, AlignRequest request, double from, double look, CancellationToken cancellationToken)
+    {
+        from = Clamp(from, request.Duration - look);
+        var samples = await request.ReadAudio(from, look, cancellationToken).ConfigureAwait(false);
+        var speech = engine.FindSpeech(samples);
+        if (speech.Count == 0)
+        {
+            return null;
+        }
+
+        var at = speech.Select(s => Math.Max(0, s.Start - 0.4)).MaxBy(t => speech.Sum(s => Math.Max(0, Math.Min(s.End, t + Clip) - Math.Max(s.Start, t))));
+        var begin = Math.Min(samples.Length, (int)(at * SpeechEngine.SampleRate));
+        return (from + at, samples.AsMemory(begin, Math.Min(samples.Length - begin, (int)(Clip * SpeechEngine.SampleRate))));
+    }
+
+    private static async Task<List<HeardWord>> WordsAsync(SpeechEngine engine, AlignRequest request, double at, Memory<float> clip, CancellationToken cancellationToken)
+        => (await engine.ReadAsync(clip, request.SpeechLanguage, cancellationToken).ConfigureAwait(false)).Select(w => w with { Start = w.Start + at }).ToList();
 
     private async Task<Alignment> BySpeechAsync(List<Cue> cues, AlignRequest request, CancellationToken cancellationToken)
     {
@@ -454,6 +556,7 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
             log?.Invoke(FormattableString.Invariant($"Speech pattern over {parts.Count} parts: x{fit.Scale:0.#####} {fit.Offset:+0.00;-0.00} s, score {fit.Score:0.00}, lead {fit.Lead:0.0}, {fit.Agreeing} agree, {fit.Lines} lines"));
             if (IsClear(fit, parts.Count) && (!request.Many || fit.Agreeing >= Math.Ceiling(parts.Count * 0.75)))
             {
+                _disagree = fit.Agreeing < parts.Count && fit.Scale == 1;
                 return new Alignment(fit.Scale, fit.Offset, false, _heard);
             }
         }

@@ -25,6 +25,9 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>Gets or sets a value indicating whether new movies and episodes are checked by themselves.</summary>
     public bool CheckNew { get; set; }
 
+    /// <summary>Gets or sets when subtitles that turn out to be another episode's are moved there by themselves: off, new (only new videos and subtitles) or all.</summary>
+    public string MoveWrong { get; set; } = "off";
+
     /// <summary>Gets or sets the subtitle languages that are checked when nobody picks a single subtitle. Empty means all; "und" means subtitles without a language.</summary>
     public string[] Languages { get; set; } = [];
 
