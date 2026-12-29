@@ -15,7 +15,7 @@ A Jellyfin plugin that moves subtitles that are too early or too late to the rig
 ## What it can't do
 
 - Picture subtitles (Blu-ray PGS, DVD VobSub) have no text times to change.
-- Subtitles for a longer cut of the video keep the lines of scenes this video doesn't have; those flash by at the cut. When there are too many of them, or it isn't clear where the videos differ, the plugin says so and changes nothing. If the subtitles are in another language than the audio, it can only follow one shift or another film speed.
+- Subtitles for a longer cut of the video keep the lines of scenes this video doesn't have; those flash by at the cut. When there are too many of them, or it isn't clear where the videos differ, the plugin says so and changes nothing. With audio in another language, it finds such jumps by when people talk: up to five of them, at least three minutes apart, in videos of ten minutes or more.
 - The option shows in Jellyfin's web client and in apps built on it. Other apps don't load it, but they do play the fixed subtitles.
 - Automatic fixing needs Jellyfin on Linux (x64 or arm64), which includes the Docker image. On other systems the plugin loads, but only shifting by hand is available.
 
@@ -64,6 +64,8 @@ While a sync or **Try all again** runs, it's also shown under Jellyfin's running
 When the plugin hears clear speech in several places and none of it is in the subtitles, it says they're for another video. For an episode, it also looks through the subtitle files of the same season, and names the episode whose files have the right lines.
 
 - **Preview** plays half a minute of the video, with what is said next to what the subtitles have there.
+- **Move to S01E05** gives the file to the episode it's for, when the plugin found that by listening to the closest episodes of the season. The file gets that episode's name, and its timing is corrected there. A wrong file that is in the way moves on to its own episode, so files can swap places; if its episode isn't known, it's replaced. A right file stays, and the new one goes next to it with "Moved" in its name. **Move all** does this for the whole list.
+- To do this by itself, choose when under **Settings → Move wrong subtitles to the right episode by themselves**: only for new episodes and new subtitle files, or for everything that is checked. It's off by default. Finding the episode takes up to about two minutes for each wrong file, and nothing for the others. During a sync, it waits until the season is done. **History** can undo each move as a whole.
 - **Delete file** deletes a subtitle file next to the video, and **Delete all** those for other videos. A copy is kept as long as fixes are, so **History** can put them back.
 
 A subtitle downloader such as Bazarr can download the same file again, unless you block it there.
@@ -111,6 +113,7 @@ If the lines are right at the start but wrong near the end, mark a second line n
 | Only administrators can fix subtitles | Off by default: everyone can fix the subtitles of videos they can see, and a fix counts for everyone. |
 | Always show the option in the ⋮ menu too | Also when the report window offers it. |
 | Check new movies and episodes by themselves | Off by default. See [New movies and episodes](#new-movies-and-episodes). |
+| Move wrong subtitles to the right episode by themselves | Off (default), only for new episodes and new subtitle files, or for everything that is checked. See [Subtitles for another video](#subtitles-for-another-video). |
 | Subtitle languages | All by default. See [Only some languages](#only-some-languages). |
 
 Audio is processed on the server and never sent anywhere.

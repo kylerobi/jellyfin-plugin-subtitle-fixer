@@ -72,7 +72,14 @@ public sealed class RetryRun(int total) : IDisposable
 }
 
 /// <summary>The subtitles belong to another video, so moving them is no use.</summary>
-public sealed class WrongVideoException(string message) : NoMatchException(message);
+public sealed class WrongVideoException(string message, Episode? home, Track? owner) : NoMatchException(message)
+{
+    /// <summary>Gets the subtitles for this video that are with another episode, when they were found.</summary>
+    public Track? Owner => owner;
+
+    /// <summary>Gets the episode that they are for, when it was found.</summary>
+    public Episode? Home => home;
+}
 
 /// <summary>How checking one track of many ended.</summary>
 public enum FixOutcome
@@ -113,6 +120,9 @@ public sealed class FixQueue(
     private static string LibraryFolder => Path.GetDirectoryName(typeof(Plugin).Assembly.Location)!;
 
     private Lanes Turns => LazyInitializer.EnsureInitialized(ref _made, () => new Lanes(() => Together));
+
+    /// <summary>Waits until no subtitles are being worked on, and keeps others from starting until the result is disposed.</summary>
+    public Task<IDisposable> AloneAsync(CancellationToken cancellationToken) => Turns.EnterAsync(null, true, cancellationToken);
 
     /// <summary>Gets how many subtitles may be worked on at the same time.</summary>
     public int Together => Plugin.Instance?.Configuration.Together is > 0 and var chosen ? Math.Min(chosen, Most) : Automatic;
@@ -317,7 +327,7 @@ public sealed class FixQueue(
             if (ex is NoMatchException)
             {
                 logger.LogInformation("No match for {Title} ({Track}): {Reason}", track.Title, track.Name, ex.Message);
-                store.AddFailure(track, ex.Message, ex is WrongVideoException);
+                store.AddFailure(track, ex.Message, ex as WrongVideoException);
             }
             else if (!stopping.IsCancellationRequested)
             {
@@ -350,7 +360,7 @@ public sealed class FixQueue(
         Alignment alignment;
         try
         {
-            alignment = await AlignTrackAsync(track, cues, request, model, job.OneOfMany, true, cancellationToken).ConfigureAwait(false);
+            alignment = await AlignTrackAsync(track, cues, request, model, job.OneOfMany, true, true, cancellationToken).ConfigureAwait(false);
         }
         catch (NoMatchException) when (model is null && download is not null)
         {
@@ -369,7 +379,7 @@ public sealed class FixQueue(
             }
 
             job.Message = "Listening to the audio…";
-            alignment = await AlignTrackAsync(track, cues, request, model, job.OneOfMany, true, cancellationToken).ConfigureAwait(false);
+            alignment = await AlignTrackAsync(track, cues, request, model, job.OneOfMany, true, true, cancellationToken).ConfigureAwait(false);
         }
 
         if (alignment.Points is null && alignment.Scale == 1 && Math.Abs(alignment.Offset) < 0.15)
@@ -391,9 +401,16 @@ public sealed class FixQueue(
         }
     }
 
+    /// <summary>
+    /// Whether to look for the episode that wrong subtitles are for. It takes up to two minutes a file, so a sync only does it when
+    /// they are then moved. When a person asks for one it's always done.
+    /// </summary>
+    private static bool FindsHome(bool isNew) => Plugin.Instance?.Configuration.MoveWrong is var when && (when == "all" || (isNew && when == "new"));
+
     /// <summary>Checks one of many tracks, and moves it if it's off by enough to notice.</summary>
-    public async Task<FixOutcome> CheckAsync(Track track, SyncRequest sync, CancellationToken cancellationToken)
+    public async Task<FixOutcome> CheckAsync(Track track, SyncRequest sync, CancellationToken cancellationToken, bool? find = null)
     {
+        var isNew = sync.Id == Guid.Empty;
         using var turn = await Turns.EnterAsync(store.Target(track), false, cancellationToken).ConfigureAwait(false);
         try
         {
@@ -406,7 +423,7 @@ public sealed class FixQueue(
             limit.CancelAfter(TimeSpan.FromMinutes(20));
             var (original, cues, request) = await PrepareAsync(track, true, limit.Token).ConfigureAwait(false);
             var model = request.CompareWords ? ModelStore.Find(ModelStore.Chosen) : null;
-            var alignment = await AlignTrackAsync(track, cues, request, model, true, sync.Embedded, limit.Token).ConfigureAwait(false);
+            var alignment = await AlignTrackAsync(track, cues, request, model, true, sync.Embedded, find ?? FindsHome(isNew), limit.Token).ConfigureAwait(false);
             if (model is not null && gpu.ShouldCompare() && Interlocked.Exchange(ref _comparing, 1) == 0)
             {
                 _ = Task.Run(() => CompareAsync(request, cues, model, lifetime.ApplicationStopping), CancellationToken.None);
@@ -432,7 +449,7 @@ public sealed class FixQueue(
             logger.LogInformation("No match for {Title} ({Track}): {Reason}", track.Title, track.Name, ex.Message);
             if (!track.Stream.IsForced)
             {
-                store.AddFailure(track, ex.Message, ex is WrongVideoException); // forced ones would fill the list, and are rarely worth the work
+                store.AddFailure(track, ex.Message, ex as WrongVideoException, isNew); // forced ones would fill the list, and are rarely worth the work
             }
 
             return FixOutcome.NoMatch;
@@ -493,8 +510,9 @@ public sealed class FixQueue(
     /// <param name="model">The speech model, or null when it isn't there or can't help.</param>
     /// <param name="share">Whether to share the processor with other checks.</param>
     /// <param name="embedded">Whether full subtitles inside the video may be used, which means reading the whole video.</param>
+    /// <param name="find">Whether to listen to other episodes when these subtitles are for one of those.</param>
     /// <param name="cancellationToken">Stops it.</param>
-    private async Task<Alignment> AlignTrackAsync(Track track, IReadOnlyList<Cue> cues, AlignRequest request, string? model, bool share, bool embedded, CancellationToken cancellationToken)
+    private async Task<Alignment> AlignTrackAsync(Track track, IReadOnlyList<Cue> cues, AlignRequest request, string? model, bool share, bool embedded, bool find, CancellationToken cancellationToken)
     {
         if (!track.Stream.IsForced)
         {
@@ -509,14 +527,18 @@ public sealed class FixQueue(
                     return inside;
                 }
 
-                if (ex is OtherVideoException other && await OwnerAsync(track, other.Heard, cancellationToken).ConfigureAwait(false) is { } owner)
+                if (ex is OtherVideoException other)
                 {
-                    throw new WrongVideoException($"These subtitles are for another episode. The ones for this episode are with {owner}.");
-                }
-
-                if (ex is OtherVideoException)
-                {
-                    throw new WrongVideoException(ex.Message);
+                    var home = await HomeAsync(track, cues, request, other.Heard, model, share, find ? 12 : 0, cancellationToken).ConfigureAwait(false);
+                    var owner = await OwnerAsync(track, other.Heard, cancellationToken).ConfigureAwait(false);
+                    var message = (home, owner) switch
+                    {
+                        (null, null) => ex.Message,
+                        (null, _) => $"These subtitles are for another episode. The ones for this episode are with {Label(owner!.Item as Episode)}.",
+                        (_, null) => $"These subtitles are for {Label(home)}.",
+                        _ => $"These subtitles are for {Label(home)}. The ones for this episode are with {Label(owner.Item as Episode)}."
+                    };
+                    throw new WrongVideoException(message, home, owner);
                 }
 
                 throw;
@@ -611,8 +633,8 @@ public sealed class FixQueue(
         return null;
     }
 
-    /// <summary>The episode of the same season whose subtitles have what was heard, when there is one.</summary>
-    private async Task<string?> OwnerAsync(Track track, IReadOnlyList<IReadOnlyList<HeardWord>> heard, CancellationToken cancellationToken)
+    /// <summary>The subtitles of another episode of the same season that have what was heard, when there are any.</summary>
+    private async Task<Track?> OwnerAsync(Track track, IReadOnlyList<IReadOnlyList<HeardWord>> heard, CancellationToken cancellationToken)
     {
         if (track.Item is not Episode episode)
         {
@@ -627,9 +649,9 @@ public sealed class FixQueue(
                 try
                 {
                     var lines = SubtitleDocument.Parse(await store.ReadAsync(candidate, cancellationToken).ConfigureAwait(false)).Cues;
-                    if (heard.Count(h => TextMatcher.Find(h, lines) is { } match && Math.Abs(match.Offset) < 300) >= 2)
+                    if (heard.Count(h => IsIn(h, lines)) >= 2)
                     {
-                        return candidate.Title;
+                        return candidate;
                     }
                 }
                 catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException)
@@ -641,6 +663,130 @@ public sealed class FixQueue(
 
         return null;
     }
+
+    private static bool IsIn(IReadOnlyList<HeardWord> heard, IReadOnlyList<Cue> lines) => TextMatcher.Find(heard, lines) is { } match && Math.Abs(match.Offset) < 300;
+
+    /// <summary>What was heard in an episode, so a season with many wrong files is only listened to once.</summary>
+    private sealed class Listened
+    {
+        public SemaphoreSlim Turn { get; } = new(1, 1);
+
+        public List<IReadOnlyList<HeardWord>> Clips { get; } = [];
+
+        public int Places { get; set; }
+
+        public DateTime Used { get; set; }
+    }
+
+    private readonly ConcurrentDictionary<string, Listened> _listened = new();
+
+    /// <summary>The episode of the same season that these subtitles are for, found by listening to the closest ones.</summary>
+    private async Task<Episode?> HomeAsync(Track track, IReadOnlyList<Cue> cues, AlignRequest request, IReadOnlyList<IReadOnlyList<HeardWord>> heard, string? model, bool share, int closest, CancellationToken stopping)
+    {
+        double[] places = [0.2, 0.4, 0.6, 0.8];
+        if (track.Item is not Episode episode || model is null || !track.Stream.IsExternal)
+        {
+            return null;
+        }
+
+        if (_listened.Count > 400)
+        {
+            foreach (var old in _listened.OrderBy(l => l.Value.Used).Take(200).ToList())
+            {
+                _listened.TryRemove(old.Key, out _);
+            }
+        }
+
+        string KeyOf(Track t, MediaStream voice) => $"{t.Source.Path}|{voice.Index}|{ModelStore.Chosen.Id}";
+        if (PickAudio(track) is { } own)
+        {
+            // What was just heard here tells whether the next wrong file belongs here.
+            var here = new Listened { Places = places.Length, Used = DateTime.UtcNow };
+            here.Clips.AddRange(heard);
+            _listened.TryAdd(KeyOf(track, own), here);
+        }
+
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+        limit.CancelAfter(TimeSpan.FromMinutes(6));
+        var cancellationToken = limit.Token;
+        var nearby = 0;
+        foreach (var other in store.Neighbors(episode).Take(200))
+        {
+            nearby++;
+            if (store.Source(other) is not { } source)
+            {
+                continue;
+            }
+
+            var there = new Track(other, source, track.Stream);
+            if (PickAudio(there) is not { } voice || Code(voice.Language) != request.SpeechLanguage)
+            {
+                continue;
+            }
+
+            // Further away only what was heard already, which costs nothing.
+            if (nearby > closest && !_listened.ContainsKey(KeyOf(there, voice)))
+            {
+                continue;
+            }
+
+            var known = _listened.GetOrAdd(KeyOf(there, voice), _ => new Listened());
+            var entered = false;
+            try
+            {
+                await known.Turn.WaitAsync(cancellationToken).ConfigureAwait(false);
+                entered = true;
+                known.Used = DateTime.UtcNow;
+                var matches = known.Clips.Count(c => IsIn(c, cues));
+                var length = (source.RunTimeTicks ?? 0) / (double)TimeSpan.TicksPerSecond;
+                var about = request with
+                {
+                    Duration = length,
+                    ReadAudio = (start, seconds, token) => audio.SamplesAsync(source.Path, there.IndexInFile(voice), start, seconds, token)
+                };
+
+                // Two places have to match. After two that don't, more listening is no use.
+                while (nearby <= closest && matches < 2 && known.Clips.Count - matches < 2 && known.Places < places.Length)
+                {
+                    var words = await WithEngineAsync(model, share, engine => Aligner.HearAsync(engine, about, length * places[known.Places], cancellationToken)).ConfigureAwait(false);
+                    known.Places++;
+                    if (words.Count > 0)
+                    {
+                        known.Clips.Add(words);
+                        matches += IsIn(words, cues) ? 1 : 0;
+                    }
+                }
+
+                if (matches >= 2)
+                {
+                    logger.LogInformation("The subtitles of {Title} are for {Other}", track.Title, there.Title);
+                    return other as Episode;
+                }
+            }
+            catch (IOException ex)
+            {
+                logger.LogDebug(ex, "Couldn't listen to {Title}", there.Title);
+            }
+            catch (OperationCanceledException) when (!stopping.IsCancellationRequested)
+            {
+                return null; // took too long; that they are wrong is known anyway
+            }
+            finally
+            {
+                if (entered)
+                {
+                    known.Turn.Release();
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>An episode of the same show in a few words.</summary>
+    public static string Label(Episode? episode)
+        => episode is null ? string.Empty
+            : $"{(episode.ParentIndexNumber is { } s ? $"S{s:00}" : string.Empty)}{(episode.IndexNumber is { } n ? $"E{n:00}" : string.Empty)} {episode.Name}".Trim();
 
     private Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, string? model, bool share, CancellationToken cancellationToken)
     {
@@ -848,6 +994,11 @@ public sealed class FixQueue(
     /// <summary>What was changed, without what to do next.</summary>
     public static string DescribeMove(Change change)
     {
+        if (change.Note is not null)
+        {
+            return change.Note;
+        }
+
         if (change.Deleted)
         {
             return "Deleted.";

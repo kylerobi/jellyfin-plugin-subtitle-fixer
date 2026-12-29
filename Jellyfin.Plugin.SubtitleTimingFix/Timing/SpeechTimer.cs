@@ -16,6 +16,12 @@ public sealed record Listened(double Start, double Length, IReadOnlyList<Speech>
 /// <param name="Lines">How many lines appear in the parts at that position.</param>
 public sealed record SpeechFit(double Scale, double Offset, double Score, double Lead, int Agreeing, int Lines);
 
+/// <summary>A stretch of the video where the subtitles are off by the same amount all along.</summary>
+/// <param name="From">When it starts in the video.</param>
+/// <param name="To">When it ends there.</param>
+/// <param name="Offset">Seconds to add.</param>
+public sealed record Stretch(double From, double To, double Offset);
+
 /// <summary>
 /// Lines subtitles up with speech without understanding a word: the pattern of talking and silence is the same in every
 /// language, so this works when the subtitles are a translation.
@@ -46,6 +52,132 @@ public static class SpeechTimer
         }
 
         return best!;
+    }
+
+    /// <summary>
+    /// The same when the difference jumps at a few moments, because the subtitles were made for a version with other scenes or
+    /// breaks. The parts have to cover the video from start to end.
+    /// </summary>
+    /// <param name="parts">What was listened to.</param>
+    /// <param name="cues">The subtitles.</param>
+    /// <param name="maxOffset">How far they can be off.</param>
+    /// <param name="log">Gets what was found.</param>
+    /// <returns>The stretches, or null when it isn't clear.</returns>
+    public static IReadOnlyList<Stretch>? AcrossJumps(IReadOnlyList<Listened> parts, IReadOnlyList<Cue> cues, double maxOffset, Action<string>? log = null)
+    {
+        const double Shortest = 170;
+        const int Most = 6;
+        var spoken = cues.Where(c => c.Spoken).ToList();
+        var found = Stretches(parts, spoken, maxOffset);
+        var text = string.Join(", ", found.Select(s => FormattableString.Invariant($"{s.From:0}-{s.To:0} s {s.Offset:+0.00;-0.00}")));
+
+        // A minute or two that fits elsewhere is chance, or a scene of its own; the lines there go with their neighbors.
+        while (found.Count > 1 && found.MinBy(s => s.To - s.From) is { } least && least.To - least.From < Shortest)
+        {
+            var i = found.IndexOf(least);
+            found.RemoveAt(i);
+            if (i < found.Count)
+            {
+                found[i] = found[i] with { From = least.From };
+            }
+            else
+            {
+                found[^1] = found[^1] with { To = least.To };
+            }
+
+            i = Math.Clamp(i, 1, Math.Max(1, found.Count - 1));
+            if (found.Count > 1 && Math.Abs(found[i].Offset - found[i - 1].Offset) < 0.6)
+            {
+                found[i - 1] = found[i - 1] with { To = found[i].To };
+                found.RemoveAt(i);
+            }
+        }
+
+        if (found.Count is < 2 or > Most)
+        {
+            log?.Invoke($"Speech pattern in stretches: {text}, not clear");
+            return null;
+        }
+
+        // Each stretch has to fit there by itself, without help from the others.
+        var weakest = double.MaxValue;
+        for (var i = 0; i < found.Count; i++)
+        {
+            var s = found[i];
+            var inside = parts.Select(p => Piece(p, s.From, s.To - s.From)).Where(p => p.Length >= 30).ToList();
+            var fit = inside.Count == 0 ? null : Fit(inside, spoken, 1, maxOffset);
+            weakest = Math.Min(weakest, fit is not null && Math.Abs(fit.Offset - s.Offset) < 1 ? fit.Score : 0);
+            found[i] = s with { Offset = fit?.Offset ?? s.Offset };
+        }
+
+        // And all lines together, as if the jumps weren't there. Subtitles of other films reached a weakest of 4.2.
+        var straight = spoken
+            .Select(c => (Cue: c, Stretch: found.FirstOrDefault(s => c.Start + s.Offset >= s.From && c.Start + s.Offset < s.To)))
+            .Where(c => c.Stretch is not null)
+            .Select(c => c.Cue with { Start = c.Cue.Start + c.Stretch!.Offset, End = c.Cue.End + c.Stretch.Offset })
+            .OrderBy(c => c.Start).ToList();
+        var all = Fit(parts, straight, 1, maxOffset);
+        log?.Invoke(FormattableString.Invariant($"Speech pattern in stretches: {text}, weakest {weakest:0.0}, together {all.Score:0.0}, lead {all.Lead:0.0}"));
+        return weakest >= 5 && all.Score >= 6.4 && all.Lead >= 2.4 && Math.Abs(all.Offset) < 0.6 ? found : null;
+    }
+
+    /// <summary>Finds which difference fits each minute best, where every jump has to be worth it.</summary>
+    private static List<Stretch> Stretches(IReadOnlyList<Listened> parts, List<Cue> spoken, double maxOffset)
+    {
+        const double Window = 60;
+        const double Jump = 12; // what a jump costs, in noise units: chance gives about 4 more per minute
+        var steps = (int)(maxOffset / Frame);
+        var windows = parts.SelectMany(p => Enumerable.Range(0, Math.Max(1, (int)Math.Round(p.Length / Window))).Select(i => Piece(p, p.Start + (i * Window), Window))).Where(w => w.Length > 10).ToList();
+        var overlap = windows.Select(w => Correlate(Talking(w), Showing(w, spoken, 1, steps), steps)).ToList();
+        var starts = windows.Select(w => Correlate(StartsTalking(w), Appearing(w, spoken, 1, steps), steps)).ToList();
+        var overlapNoise = Math.Sqrt(overlap.Average(o => Math.Pow(Spread(o), 2)));
+        var startsNoise = Math.Sqrt(starts.Average(o => Math.Pow(Spread(o), 2)));
+
+        var size = (2 * steps) + 1;
+        var sum = new double[size];
+        var came = new int[windows.Count][];
+        for (var w = 0; w < windows.Count; w++)
+        {
+            came[w] = new int[size];
+            var top = IndexOfMax(sum, 0, size);
+            var next = new double[size];
+            for (var d = 0; d < size; d++)
+            {
+                came[w][d] = sum[d] >= sum[top] - Jump ? d : top;
+                next[d] = Math.Max(sum[d], sum[top] - Jump) + (overlap[w][d] / overlapNoise) + (starts[w][d] / startsNoise);
+            }
+
+            sum = next;
+        }
+
+        var found = new List<Stretch>();
+        var at = IndexOfMax(sum, 0, size);
+        for (var w = windows.Count - 1; w >= 0; w--)
+        {
+            var (from, to) = (windows[w].Start, windows[w].Start + windows[w].Length);
+            var offset = (at - steps) * Frame;
+            if (found.Count > 0 && Math.Abs(found[^1].Offset - offset) < Frame / 2)
+            {
+                found[^1] = found[^1] with { From = from };
+            }
+            else
+            {
+                found.Add(new Stretch(from, to, offset));
+            }
+
+            at = came[w][at];
+        }
+
+        found.Reverse();
+        return found;
+    }
+
+    /// <summary>A piece of a part.</summary>
+    public static Listened Piece(Listened part, double from, double length)
+    {
+        var to = Math.Min(from + length, part.Start + part.Length);
+        from = Math.Max(from, part.Start);
+        return new Listened(from, to - from, part.Speech.Where(s => s.End > from && s.Start < to).Select(s => new Speech(Math.Max(from, s.Start), Math.Min(to, s.End))).ToList());
     }
 
     private static SpeechFit Fit(IReadOnlyList<Listened> parts, List<Cue> cues, double scale, double maxOffset)

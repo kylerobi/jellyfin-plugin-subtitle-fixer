@@ -17,6 +17,8 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<FixQueue>();
         serviceCollection.AddSingleton<BulkSync>();
         serviceCollection.AddHostedService(services => services.GetRequiredService<BulkSync>());
+        serviceCollection.AddSingleton<EpisodeMover>();
+        serviceCollection.AddHostedService(services => services.GetRequiredService<EpisodeMover>());
         serviceCollection.AddHostedService<TaskStarter>();
         serviceCollection.AddSingleton<WebHook>();
 

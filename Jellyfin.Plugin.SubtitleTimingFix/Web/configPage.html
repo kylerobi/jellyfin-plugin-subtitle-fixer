@@ -119,10 +119,17 @@
                     <button is="emby-button" type="button" id="TryAll" class="raised emby-button stf-main">Try all again</button>
                     <button is="emby-button" type="button" id="StopAll" class="raised emby-button" hidden>Stop</button>
                 </div>
+                <div id="AllHome" class="stf-card stf-row" style="margin-bottom:.6em" hidden>
+                    <div style="flex:1 1 16em">
+                        <div id="AllHomeName"></div>
+                        <div id="AllHomeText" class="stf-small" role="status"></div>
+                    </div>
+                    <button is="emby-button" type="button" id="MoveAll" class="raised emby-button stf-main"></button>
+                </div>
                 <div id="AllWrong" class="stf-card stf-row" style="margin-bottom:.6em" hidden>
                     <div style="flex:1 1 16em">
                         <div id="AllWrongName"></div>
-                        <div class="stf-small">Moving these is no use. Preview one first if you want to be sure.</div>
+                        <div class="stf-small">Changing their timing is no use. Preview one first if you want to be sure.</div>
                     </div>
                     <button is="emby-button" type="button" id="DeleteWrong" class="raised emby-button">Delete them</button>
                 </div>
@@ -254,6 +261,15 @@
                     <div class="fieldDescription checkboxFieldDescription">About two minutes after one is added, the subtitle files next to it are checked, and moved if they're a second or more off. Subtitle files that are added later are checked too.</div>
                 </div>
                 <div class="selectContainer">
+                    <label class="selectLabel" for="MoveWrong">Move wrong subtitles to the right episode by themselves</label>
+                    <select is="emby-select" id="MoveWrong" class="emby-select-withcolor emby-select">
+                        <option value="off">Off</option>
+                        <option value="new">Only for new episodes and new subtitle files</option>
+                        <option value="all">For everything that is checked</option>
+                    </select>
+                    <div class="fieldDescription">When a subtitle file turns out to be for another episode of the same season, it's moved there and its timing is corrected. Wrong files that are in the way there move on to their own episode. Finding the episode takes up to about two minutes for each wrong file. You can undo it in the History tab.<b id="MoveNeeds" hidden> This also needs "Check new movies and episodes by themselves" above.</b></div>
+                </div>
+                <div class="selectContainer">
                     <label class="selectLabel" for="AddLanguage">Subtitle languages</label>
                     <select is="emby-select" id="AddLanguage"></select>
                     <div class="fieldDescription">Used for new videos, seasons, shows and everything. Without a choice, all languages are checked. A single subtitle that someone picks is always checked.</div>
@@ -356,6 +372,7 @@
                     supported = s.Supported;
                     showFailures(s.Failures);
                     showAllAgain(s.Failures.length, s.Retry);
+                    showMoving(s.Failures.filter(function (f) { return f.HomeId || f.OwnerKey; }).length, s.Moving);
                     var m = s.Model;
                     var loading = m.Progress !== null && m.Progress !== undefined;
                     $('ModelState').textContent = m.Ready ? 'The speech model is ready.'
@@ -372,7 +389,7 @@
                     $('TogetherState').textContent = 'Automatic checks ' + t.Automatic + ' here: Jellyfin has ' + plural(t.Processors, 'processor thread')
                         + (t.FreeMegabytes ? ' and ' + (t.FreeMegabytes / 1024).toFixed(1) + ' GB of memory available' : '')
                         + '.';
-                    if (loading || s.Looking || (s.Retry && s.Retry.Running)) timer = setTimeout(loadStatus, 1500);
+                    if (loading || s.Looking || (s.Retry && s.Retry.Running) || (s.Moving && s.Moving.Running)) timer = setTimeout(loadStatus, 1500);
                 });
             }
 
@@ -389,6 +406,25 @@
             }
             $('TryAll').addEventListener('click', function () { call('POST', 'Admin/Failures/Retry', null, null).then(loadStatus); });
             $('StopAll').addEventListener('click', function () { call('POST', 'Admin/Failures/Retry/Stop', null, null).then(loadStatus); });
+
+            function showMoving(count, m) {
+                moving = !!(m && m.Running);
+                $('AllHome').hidden = !count && !m;
+                $('AllHomeName').textContent = moving ? 'Moving subtitles to their episodes'
+                    : count ? plural(count, 'subtitle file') + (count === 1 ? ' belongs to another episode' : ' belong to other episodes') : 'Subtitles were moved to their episodes';
+                $('AllHomeText').textContent = m ? m.Message : 'They get that episode\'s file name, and their timing is corrected there. Files can swap places.';
+                $('MoveAll').textContent = count === 1 ? 'Move it' : 'Move all ' + count;
+                $('MoveAll').hidden = moving || !count;
+                page.querySelectorAll('.stf-home').forEach(function (b) { b.disabled = moving; });
+            }
+            var moving = false;
+            function moveToEpisode(key, name) {
+                Dashboard.confirm(name + ' Wrong subtitles in the way there move on to their own episode, or are replaced when that isn\'t known. ' + (keepDays ? 'You can undo it in the History tab for ' + plural(keepDays, 'day') + '.' : 'You can undo it in the History tab.'), key ? 'Move these subtitles?' : 'Move all to their episodes?', function (yes) {
+                    if (!yes) return;
+                    call('POST', 'Admin/Failures/Move', { Key: key }, null).then(function () { return ''; }, function (e) { return problem(e, 'This couldn\'t be done.'); }).then(function (m) { $('Retried').textContent = m || ''; return loadStatus(); });
+                });
+            }
+            $('MoveAll').addEventListener('click', function () { moveToEpisode(null, 'Every file in this list whose episode is known is moved there.'); });
 
             // What is being tried again, by key. The list can be drawn again meanwhile, so the rows get their text from here.
             var retries = {};
@@ -449,6 +485,15 @@
                     var file = f.Key.split('/').slice(2).join('/');
                     var actions = el('div', 'stf-actions');
                     actions.append(button('Preview', function () { openLook(f.ItemId, file); }, true));
+                    if (f.HomeId || f.OwnerKey) {
+                        var other = f.HomeId ? f.HomeName : f.OwnerName;
+                        var there = (/^S\d+E\d+/.exec(other) || [other])[0];
+                        var home = button(f.HomeId ? 'Move to ' + there : 'Get the right ones from ' + there, function () {
+                            moveToEpisode(f.Key, f.Title + ' · ' + f.TrackName + '.' + (f.HomeId ? ' These go to ' + f.HomeName + '.' : '') + (f.OwnerKey ? ' The right ones come from ' + f.OwnerName + '.' : ''));
+                        }, true);
+                        home.classList.add('stf-home');
+                        actions.append(home);
+                    }
                     if (supported) actions.append(again);
                     if (!f.Wrong) actions.append(button('Match by hand', function () { openVideo(f.ItemId, file); }));
                     if (!/^\d+$/.test(file)) actions.append(button('Delete file', function () { deleteFile(f.ItemId, file, f.Title + ' · ' + f.TrackName); }));
@@ -533,9 +578,9 @@
                 list.forEach(function (s) {
                     var row = el('div', 'stf-card stf-row');
                     var text = el('div');
-                    text.append(el('div', '', 'Sync of ' + s.Name), el('div', 'stf-small', plural(s.Count, 'subtitle') + ' moved. ' + new Date(s.When).toLocaleString()));
+                    text.append(el('div', '', (s.Move ? 'Moved to the right episodes: ' : 'Sync of ') + s.Name), el('div', 'stf-small', plural(s.Count, s.Move ? 'change' : 'subtitle') + (s.Move ? '. ' : ' moved. ') + new Date(s.When).toLocaleString()));
                     row.append(text, button('Undo all', function () {
-                        Dashboard.confirm('Put back the originals of ' + plural(s.Count, 'subtitle') + '?', 'Undo the sync of ' + s.Name, function (yes) { if (yes) undo('Admin/Syncs/' + s.Id + '/Undo'); });
+                        Dashboard.confirm(s.Move ? 'Every file goes back to where it was, with its old timing.' : 'Put back the originals of ' + plural(s.Count, 'subtitle') + '?', s.Move ? 'Undo moving the subtitles of ' + s.Name : 'Undo the sync of ' + s.Name, function (yes) { if (yes) undo('Admin/Syncs/' + s.Id + '/Undo'); });
                     }));
                     box.append(row);
                 });
@@ -1121,11 +1166,17 @@
                 if (this.value) { languages.push(this.value); showLanguages(); }
             });
 
+            function moveNeeds() { $('MoveNeeds').hidden = $('MoveWrong').value !== 'new' || $('CheckNew').checked; }
+            $('MoveWrong').addEventListener('change', moveNeeds);
+            $('CheckNew').addEventListener('change', moveNeeds);
+
             page.addEventListener('pageshow', function () {
                 Dashboard.showLoadingMsg();
                 Promise.all([Promise.all([ApiClient.getPluginConfiguration(ID), loadLanguages()]).then(function (r) {
                     var c = r[0];
                     $('CheckNew').checked = c.CheckNew;
+                    $('MoveWrong').value = c.MoveWrong;
+                    moveNeeds();
                     languages = (c.Languages || []).slice();
                     showLanguages();
                     showOnly();
@@ -1153,6 +1204,7 @@
                     $('KeepDays').value = keepDays;
                     c.AdminsOnly = $('AdminsOnly').checked;
                     c.CheckNew = $('CheckNew').checked;
+                    c.MoveWrong = $('MoveWrong').value;
                     c.Languages = languages;
                     c.AlwaysInMenu = $('AlwaysInMenu').checked;
                     return ApiClient.updatePluginConfiguration(ID, c);
