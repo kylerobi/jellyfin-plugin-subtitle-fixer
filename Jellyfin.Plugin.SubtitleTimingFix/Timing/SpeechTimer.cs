@@ -37,14 +37,19 @@ public static class SpeechTimer
     ];
 
     /// <summary>Finds the position where the subtitles fit the speech best.</summary>
-    public static SpeechFit Fit(IReadOnlyList<Listened> parts, IReadOnlyList<Cue> cues, double maxOffset, bool sameSpeed = false)
+    /// <param name="parts">What was listened to.</param>
+    /// <param name="cues">The subtitles.</param>
+    /// <param name="maxOffset">How far they can be off.</param>
+    /// <param name="sameSpeed">Whether to try no other speeds.</param>
+    /// <param name="known">Keeps what was worked out per part, for when the same subtitles are tried again with more parts.</param>
+    public static SpeechFit Fit(IReadOnlyList<Listened> parts, IReadOnlyList<Cue> cues, double maxOffset, bool sameSpeed = false, Dictionary<(double Start, double Scale), (double[] Overlap, double[] Starts)>? known = null)
     {
         var spoken = cues.Where(c => c.Spoken).ToList();
         SpeechFit? best = null;
         foreach (var scale in sameSpeed ? [1] : Scales)
         {
             // Another speed has to be clearly better than none, because it's rare.
-            var fit = Fit(parts, spoken, scale, maxOffset);
+            var fit = Fit(parts, spoken, scale, maxOffset, known);
             if (best is null || fit.Score > best.Score * (best.Scale == 1 ? 1.15 : 1))
             {
                 best = fit;
@@ -180,13 +185,23 @@ public static class SpeechTimer
         return new Listened(from, to - from, part.Speech.Where(s => s.End > from && s.Start < to).Select(s => new Speech(Math.Max(from, s.Start), Math.Min(to, s.End))).ToList());
     }
 
-    private static SpeechFit Fit(IReadOnlyList<Listened> parts, List<Cue> cues, double scale, double maxOffset)
+    private static SpeechFit Fit(IReadOnlyList<Listened> parts, List<Cue> cues, double scale, double maxOffset, Dictionary<(double Start, double Scale), (double[] Overlap, double[] Starts)>? known = null)
     {
         // Two signs that the position is right: lines are on screen while someone talks, and they appear at the moment
         // someone starts talking. The second is much sharper in professionally timed subtitles.
         var steps = (int)(maxOffset / Frame);
-        var overlap = parts.Select(p => Correlate(Talking(p), Showing(p, cues, scale, steps), steps)).ToList();
-        var starts = parts.Select(p => Correlate(StartsTalking(p), Appearing(p, cues, scale, steps), steps)).ToList();
+        var signs = parts.Select(p =>
+        {
+            if (known is null || !known.TryGetValue((p.Start, scale), out var both))
+            {
+                both = (Correlate(Talking(p), Showing(p, cues, scale, steps), steps), Correlate(StartsTalking(p), Appearing(p, cues, scale, steps), steps));
+                known?.Add((p.Start, scale), both);
+            }
+
+            return both;
+        }).ToList();
+        var overlap = signs.ConvertAll(s => s.Item1);
+        var starts = signs.ConvertAll(s => s.Item2);
         var each = overlap.Zip(starts, Combine).ToList();
         var total = Combine(Sum(overlap, parts), Sum(starts, parts));
 

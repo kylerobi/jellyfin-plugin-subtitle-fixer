@@ -95,6 +95,9 @@ public sealed class SpeechEngine : IDisposable
     /// <summary>Gets a value indicating whether this computer can run the speech engine that comes with the plugin.</summary>
     public static bool Supported => OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64;
 
+    /// <summary>Gets the two-letter code of the language of the last words, when it was asked to find that out ("auto").</summary>
+    public string? Language { get; private set; }
+
     /// <summary>When someone speaks, in seconds from the start of the samples.</summary>
     public IReadOnlyList<Speech> FindSpeech(float[] samples)
     {
@@ -166,6 +169,7 @@ public sealed class SpeechEngine : IDisposable
     private async Task<IReadOnlyList<HeardWord>> RecognizeAsync(ReadOnlyMemory<float> samples, string language, CancellationToken cancellationToken)
     {
         var words = new List<HeardWord>();
+        Language = null;
         var processor = Words().CreateBuilder()
             .WithLanguage(WhisperFactory.GetSupportedLanguages().Contains(language) ? language : "auto")
             .WithThreads(_threads)
@@ -183,6 +187,7 @@ public sealed class SpeechEngine : IDisposable
             await foreach (var segment in processor.ProcessAsync(samples, cancellationToken).ConfigureAwait(false))
             {
                 AddWords(segment, words);
+                Language = segment.Language is { Length: > 0 } heard ? heard : null;
             }
         }
 
