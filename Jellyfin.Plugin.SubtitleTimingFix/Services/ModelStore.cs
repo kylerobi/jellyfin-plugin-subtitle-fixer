@@ -34,7 +34,12 @@ public sealed class ModelStore(IHttpClientFactory http, IHostApplicationLifetime
 
     public static SpeechModel Chosen => Models.FirstOrDefault(m => m.Id == Plugin.Instance?.Configuration.Model) ?? Models[1];
 
-    public static string PathOf(SpeechModel model) => Path.Combine(Plugin.DataFolder, "models", $"ggml-{model.Id}.bin");
+    /// <summary>The model's file here or, so it isn't downloaded twice, in Live Subtitles' folder. Null when it's in neither.</summary>
+    public static string? Find(SpeechModel model) => new[] { PathOf(model), OtherPathOf(model) }.FirstOrDefault(File.Exists);
+
+    private static string PathOf(SpeechModel model) => Path.Combine(Plugin.DataFolder, "models", $"ggml-{model.Id}.bin");
+
+    private static string OtherPathOf(SpeechModel model) => Path.Combine(Path.GetDirectoryName(Plugin.DataFolder)!, "LiveSubtitles", "models", $"ggml-{model.Id}.bin");
 
     /// <summary>
     /// The model's file, downloaded first if needed. The download carries on when whoever asked for it stops waiting.
@@ -44,9 +49,9 @@ public sealed class ModelStore(IHttpClientFactory http, IHostApplicationLifetime
         var path = PathOf(model);
         lock (_lock)
         {
-            if (File.Exists(path))
+            if (Find(model) is { } there)
             {
-                return Task.FromResult(path);
+                return Task.FromResult(there);
             }
 
             if (_download is { Task.IsCompleted: false } running)
@@ -78,6 +83,19 @@ public sealed class ModelStore(IHttpClientFactory http, IHostApplicationLifetime
     {
         Error = null;
         Progress = 0;
+        // Live Subtitles may be downloading the same model right now.
+        while (new FileInfo(OtherPathOf(model) + ".part") is { Exists: true } other && DateTime.UtcNow - other.LastWriteTimeUtc < TimeSpan.FromMinutes(1))
+        {
+            Progress = Math.Min(1, other.Length / (model.Megabytes * 1048576.0));
+            await Task.Delay(1000, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (Find(model) is { } there)
+        {
+            Progress = null;
+            return there;
+        }
+
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var partial = path + ".part";
         var origin = Environment.GetEnvironmentVariable("SUBTITLETIMINGFIX_TEST_MODELS") ?? "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";

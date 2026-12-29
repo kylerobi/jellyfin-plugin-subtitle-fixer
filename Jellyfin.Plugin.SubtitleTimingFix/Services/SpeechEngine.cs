@@ -23,8 +23,11 @@ public sealed class SpeechEngine : IDisposable
     private static readonly Lock LoadLock = new();
     private static bool _loaded;
 
-    /// <summary>One at a time on the graphics card: together they aren't faster, and each needs memory there.</summary>
-    private static readonly SemaphoreSlim GpuLane = new(1, 1);
+    /// <summary>
+    /// One at a time on the graphics card: together they aren't faster, and each needs memory there. Live Subtitles takes
+    /// turns with the same one. Each plugin has its own copy of this class, so it's kept where both can find it.
+    /// </summary>
+    private static readonly SemaphoreSlim GpuLane = SharedLane();
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<SpeechEngine, string> Busy = new();
     private static volatile bool _sawGpu;
@@ -257,6 +260,21 @@ public sealed class SpeechEngine : IDisposable
         }
 
         Flush();
+    }
+
+    private static SemaphoreSlim SharedLane()
+    {
+        const string Name = "KyleRobi.SpeechGpuLane"; // the same in Live Subtitles
+        lock (AppDomain.CurrentDomain)
+        {
+            if (AppDomain.CurrentDomain.GetData(Name) is not SemaphoreSlim lane)
+            {
+                lane = new SemaphoreSlim(1, 1);
+                AppDomain.CurrentDomain.SetData(Name, lane);
+            }
+
+            return lane;
+        }
     }
 
     private static void Load(string voiceModelPath, string libraryFolder)

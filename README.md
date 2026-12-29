@@ -103,7 +103,7 @@ If the lines are right at the start but wrong near the end, mark a second line n
 
 | Setting | What it does |
 | --- | --- |
-| Speech model | How well words are recognized. It's downloaded from huggingface.co the first time (75, 142 or 466 MB) and checked against its published checksum. Until it's there, the plugin compares speech with lines, which needs no download. |
+| Speech model | How well words are recognized. It's downloaded from huggingface.co the first time (75, 142 or 466 MB) and checked against its published checksum. Until it's there, the plugin compares speech with lines, which needs no download. A model that [Live Subtitles](https://github.com/kylerobi/jellyfin-plugin-live-subtitles) already downloaded is used from there. |
 | Turn speech into text on | The graphics card, the processor, or whichever is faster on this server. |
 | Processor threads | Shared by the subtitles that a sync checks at the same time; a single fix that someone asks for gets all of them. 0 uses at most half of the processor, and at most 4 for each subtitle. |
 | Subtitles checked at the same time | **Automatic** looks at the processor threads and the available memory and picks 1 to 4. You can also choose 1 to 8. Only one uses the graphics card at a time; the others read audio and look for speech meanwhile. More helps most when reading the videos is slow, such as over a network. |
