@@ -110,10 +110,31 @@ public sealed class SpeechEngine : IDisposable
             return []; // too short for whisper.cpp to time words in, see below
         }
 
+        return await TakeTurnAsync(() => RecognizeAsync(samples, language, cancellationToken), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The two-letter code of the language that is spoken, or null when it isn't known.</summary>
+    /// <param name="samples">At most 30 seconds of audio.</param>
+    /// <param name="cancellationToken">Stops waiting for the graphics card.</param>
+    public Task<string?> LanguageAsync(float[] samples, CancellationToken cancellationToken)
+        => TakeTurnAsync(
+            async () =>
+            {
+                var processor = Words().CreateBuilder().WithThreads(_threads).Build();
+                await using (processor.ConfigureAwait(false))
+                {
+                    return processor.DetectLanguage(samples);
+                }
+            },
+            cancellationToken);
+
+    /// <summary>Only one at a time uses the graphics card.</summary>
+    private async Task<T> TakeTurnAsync<T>(Func<Task<T>> work, CancellationToken cancellationToken)
+    {
         if (!_useGpu)
         {
             Busy[this] = "cpu";
-            return await RecognizeAsync(samples, language, cancellationToken).ConfigureAwait(false);
+            return await work().ConfigureAwait(false);
         }
 
         await GpuLane.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -122,11 +143,11 @@ public sealed class SpeechEngine : IDisposable
             Busy[this] = GpuFound ? "gpu" : "cpu";
             _sawGpu = _words is not null && GpuFound; // it's only said when the model is loaded
             GpuInUse?.Invoke(true);
-            var words = await RecognizeAsync(samples, language, cancellationToken).ConfigureAwait(false);
+            var result = await work().ConfigureAwait(false);
 
             // A Vulkan loader without a working driver only shows here: whisper.cpp then uses the processor.
             GpuFound = _sawGpu;
-            return words;
+            return result;
         }
         finally
         {
@@ -135,14 +156,14 @@ public sealed class SpeechEngine : IDisposable
         }
     }
 
+    private WhisperFactory Words() => _words ??= WhisperFactory.FromPath(
+        _modelPath ?? throw new InvalidOperationException("No speech model."),
+        new WhisperFactoryOptions { UseGpu = _useGpu, UseDtwTimeStamps = true, HeadsPreset = _heads });
+
     private async Task<IReadOnlyList<HeardWord>> RecognizeAsync(ReadOnlyMemory<float> samples, string language, CancellationToken cancellationToken)
     {
-        _words ??= WhisperFactory.FromPath(
-            _modelPath ?? throw new InvalidOperationException("No speech model."),
-            new WhisperFactoryOptions { UseGpu = _useGpu, UseDtwTimeStamps = true, HeadsPreset = _heads });
-
         var words = new List<HeardWord>();
-        var processor = _words.CreateBuilder()
+        var processor = Words().CreateBuilder()
             .WithLanguage(WhisperFactory.GetSupportedLanguages().Contains(language) ? language : "auto")
             .WithThreads(_threads)
             .WithNoContext()

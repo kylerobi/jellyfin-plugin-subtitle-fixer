@@ -47,6 +47,13 @@ public readonly record struct ShiftPoint(double Time, double Offset);
 /// <summary>The subtitles couldn't be matched to the audio. The message is shown to the user.</summary>
 public class NoMatchException(string message) : Exception(message);
 
+/// <summary>Much was heard clearly, in several places, and none of it is in the subtitles.</summary>
+/// <param name="heard">What was heard at each place.</param>
+public sealed class OtherVideoException(IReadOnlyList<IReadOnlyList<HeardWord>> heard) : NoMatchException("Nothing that was heard in this video is in these subtitles. They seem to be for another video.")
+{
+    public IReadOnlyList<IReadOnlyList<HeardWord>> Heard => heard;
+}
+
 /// <summary>There is too little text to match, by the plugin or by hand.</summary>
 public sealed class TooFewLinesException() : NoMatchException("These subtitles have too few spoken lines to match.");
 
@@ -55,8 +62,9 @@ public sealed class TooFewLinesException() : NoMatchException("These subtitles h
 /// <param name="SpeechLanguage">Two-letter code for the audio, or "auto".</param>
 /// <param name="CompareWords">Whether the subtitles may be in the language that is spoken.</param>
 /// <param name="ReadAudio">Reads 16 kHz samples: start and length in seconds.</param>
+/// <param name="SameLanguage">Whether the subtitles are surely in the language that is spoken.</param>
 /// <param name="Many">One of many that nobody looks at: try the speech pattern first, which is several times faster, and only trust it when it's the same all through the video.</param>
-public sealed record AlignRequest(double Duration, string SpeechLanguage, bool CompareWords, Func<double, double, CancellationToken, Task<float[]>> ReadAudio, bool Many = false);
+public sealed record AlignRequest(double Duration, string SpeechLanguage, bool CompareWords, Func<double, double, CancellationToken, Task<float[]>> ReadAudio, bool Many = false, bool SameLanguage = false);
 
 /// <summary>
 /// Works out how far off subtitles are while listening to as little audio as possible: a sentence near the start, another
@@ -92,9 +100,37 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
 
     private const string Unmatched = "The plugin couldn't match these subtitles to what is said in this video.";
 
+    /// <summary>This many words in half a minute are clear speech, and not a guess at music or noise.</summary>
+    private const int Clearly = 45;
+
+    private readonly List<(IReadOnlyList<HeardWord> Words, float[] Clip)> _missing = [];
+    private bool _recognized;
     private double _heard;
 
     public async Task<Alignment> AlignAsync(IReadOnlyList<Cue> cues, AlignRequest request, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await FindAsync(cues, request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (NoMatchException) when (request.SameLanguage && !_recognized && _missing.Count >= 3 && cues.Count(c => c.Spoken) >= 60)
+        {
+            // A wrong language in the video's file would look the same: this is asked for words that aren't spoken.
+            foreach (var (_, clip) in _missing.TakeLast(2))
+            {
+                var spoken = await engine.LanguageAsync(clip, cancellationToken).ConfigureAwait(false);
+                if (spoken != request.SpeechLanguage)
+                {
+                    log?.Invoke($"The audio is marked as {request.SpeechLanguage} but sounds like {spoken}");
+                    throw new NoMatchException("The plugin couldn't match these subtitles. The audio may be in another language than the video's file says.");
+                }
+            }
+
+            throw new OtherVideoException(_missing.ConvertAll(m => m.Words));
+        }
+    }
+
+    private async Task<Alignment> FindAsync(IReadOnlyList<Cue> cues, AlignRequest request, CancellationToken cancellationToken)
     {
         var spoken = cues.Where(c => c.Spoken).ToList();
         if (spoken.Count < 5)
@@ -353,6 +389,12 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
             _heard += Clip;
             var match = TextMatcher.Find(words.Select(w => w with { Start = w.Start + from + at }).ToList(), cues);
             log?.Invoke(FormattableString.Invariant($"Listened at {from + at:0} s: {words.Count} words, ") + (match is null ? "no clear match" : FormattableString.Invariant($"{match.Lines} lines, {match.Offset:+0.00;-0.00} s")));
+            _recognized |= match is not null;
+            if (match is null && words.Count >= Clearly)
+            {
+                _missing.Add((words, clip.ToArray()));
+            }
+
             if (match is not null && fits?.Invoke(match) != false)
             {
                 return match;

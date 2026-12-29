@@ -59,6 +59,19 @@ In **Sync now**, search for a show and press **Sync all episodes**, or **Seasons
 
 While a sync or **Try all again** runs, it's also shown under Jellyfin's running tasks, with its progress and a stop button. In **Dashboard → Scheduled Tasks** you can start **Sync subtitles** yourself or give it a schedule: it carries on with a stopped sync, or checks everything that is new or changed.
 
+### Subtitles for another video
+
+When the plugin hears clear speech in several places and none of it is in the subtitles, it says they're for another video. For an episode, it also looks through the subtitle files of the same season, and names the episode whose files have the right lines.
+
+- **Preview** plays half a minute of the video, with what is said next to what the subtitles have there.
+- **Delete file** deletes a subtitle file next to the video, and **Delete all** those for other videos. A copy is kept as long as fixes are, so **History** can put them back.
+
+A subtitle downloader such as Bazarr can download the same file again, unless you block it there.
+
+### Subtitles in another language than the audio
+
+When listening isn't clear enough, the plugin looks at the subtitles inside the video, which are nearly always on time. Lines in any language appear at about the same moments, so the file can follow those, also when they're pictures (Blu-ray, DVD).
+
 ### Forced subtitles
 
 Forced subtitles only have the few lines spoken in another language. That's usually too little to match by listening, so the plugin looks for the same lines in the video's **full subtitles in the same language**. It matches those to the audio and puts the forced lines at the same places.
