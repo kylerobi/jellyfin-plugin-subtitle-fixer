@@ -254,7 +254,7 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
 
             if (await JumpAsync(inside, a.Offset, b.Offset, request, cancellationToken).ConfigureAwait(false) is not var (last, next))
             {
-                return null; // lines would land on top of each other: they belong to a scene this video doesn't have
+                return null; // these lines belong to a scene this video doesn't have
             }
 
             log?.Invoke(FormattableString.Invariant($"Jumps {jump:+0.00;-0.00} s between {last.End:0.0} and {next.Start:0.0} s"));
@@ -271,7 +271,7 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
     /// <summary>
     /// Finds the two lines between which the difference jumps: lines before it should appear when someone starts talking with
     /// the first difference, and lines after it with the second. Pauses are preferred, since cuts are rarely in mid-sentence.
-    /// Null when lines would land on top of each other everywhere.
+    /// Null when lines would end up in another order everywhere.
     /// </summary>
     private async Task<(Cue Last, Cue Next)?> JumpAsync(List<Cue> lines, double before, double after, AlignRequest request, CancellationToken cancellationToken)
     {
@@ -292,8 +292,9 @@ public sealed class Aligner(SpeechEngine engine, Action<string>? log = null)
 
             // What's left of the pause in the video.
             var pause = lines[i + 1].Start + after - lines[i].End - before;
-            var withPause = cost - (Math.Clamp(pause, 0, 4) * 0.15);
-            if (pause >= -1.5 && withPause < best.Cost)
+            var withPause = cost - (Math.Clamp(pause, -4, 4) * 0.15);
+            var inOrder = lines[i + 1].Start + after > lines[i].Start + before + 0.3;
+            if (inOrder && withPause < best.Cost)
             {
                 best = (i, withPause);
             }
