@@ -474,17 +474,25 @@
                         : (m.Error ? m.Error + ' ' : '') + 'The speech model (' + m.Megabytes + ' MB) will be downloaded the first time it\'s needed.';
                     $('Download').hidden = m.Ready || loading;
                     var p = s.Speed;
-                    $('SpeedState').textContent = p.GpuProblem ? p.GpuProblem
+                    $('SpeedState').textContent = p.GpuProblem ? p.GpuProblem + againText(p.Retry)
                         : p.Gpu && p.Cpu ? 'Listening to one minute of audio takes ' + p.Gpu + ' s on this server\'s graphics card and ' + p.Cpu + ' s on its processor.'
                         : p.NoGpu && $('Processor').value !== 'cpu' ? 'No graphics card that can do this was found, so the processor does it.'
                         : 'Both are timed after the first fix. Without a usable graphics card, the processor does it.';
-                    $('RetryGpu').hidden = !p.GpuProblem;
+                    $('RetryGpu').hidden = !(p.Retry && p.Retry.At);
                     var t = s.Together;
                     $('TogetherState').textContent = 'Automatic checks ' + t.Automatic + ' here: Jellyfin has ' + plural(t.Processors, 'processor thread')
                         + (t.FreeMegabytes ? ' and ' + (t.FreeMegabytes / 1024).toFixed(1) + ' GB of memory available' : '')
                         + '.';
                     if (loading || s.Looking || (s.Retry && s.Retry.Running) || (s.Moving && s.Moving.Running)) timer = setTimeout(loadStatus, 1500);
                 });
+            }
+
+            // When the graphics card is tried again after a problem.
+            function againText(r) {
+                if (!r) return '';
+                var after = r.At ? ' after ' + new Date(r.At).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
+                return r.Restart ? ' The graphics card is tried again by itself once Jellyfin has restarted' + after + '.'
+                    : ' The graphics card is tried again by itself with the next subtitles' + after + '.';
             }
 
             function showAllAgain(count, r) {
@@ -735,7 +743,7 @@
                     (c ? c.Doing : []).forEach(function (d) { $('ProgressDoing').append(el('div', '', d)); });
                     var u = s.Using;
                     $('UsingName').textContent = 'Words are recognized on: ' + (u.Gpu ? 'graphics card (GPU).' : u.Gpu === false ? 'processor (CPU).' : 'graphics card or processor.');
-                    $('UsingWhy').textContent = u.Why;
+                    $('UsingWhy').textContent = u.Why + againText(u.Retry);
                     $('UsingNow').textContent = u.Doing === 'gpu' ? 'Now: recognizing words on the GPU.'
                         : u.Doing === 'cpu' ? 'Now: recognizing words on the CPU.'
                         : u.Doing ? 'Now: finding where people talk. This small step always runs on the CPU.' : '';

@@ -502,7 +502,7 @@ public sealed class FixQueue(
     {
         var setting = Plugin.Instance?.Configuration.Processor;
         var speed = gpu.Read();
-        var known = SpeechEngine.GpuFound || SpeechEngine.NoGpu || setting == "cpu" || speed.GpuProblem is not null;
+        var known = SpeechEngine.GpuFound || SpeechEngine.NoGpu || setting == "cpu" || speed.Waiting();
         bool? card = known ? SpeechEngine.GpuFound && gpu.UseGpu() : null;
         return new
         {
@@ -514,6 +514,7 @@ public sealed class FixQueue(
                 false => setting == "cpu" ? "As chosen in Settings."
                     : speed.GpuProblem ?? (SpeechEngine.NoGpu ? "No graphics card that can do this was found." : "It's the faster one on this server.")
             },
+            Retry = card == false ? gpu.Retry() : null,
             SpeechEngine.Doing
         };
     }
@@ -849,7 +850,7 @@ public sealed class FixQueue(
             catch (Exception ex) when (ex is not (NoMatchException or OperationCanceledException or IOException))
             {
                 logger.LogWarning(ex, "The graphics card couldn't be used, so the processor does it");
-                gpu.Write(gpu.Read() with { GpuProblem = "The graphics card couldn't be used: " + ex.Message });
+                gpu.Failed(ex);
             }
         }
 
@@ -889,7 +890,16 @@ public sealed class FixQueue(
                 return Math.Round(watch.Elapsed.TotalSeconds, 2);
             }
 
-            var card = await TimeAsync(true).ConfigureAwait(false);
+            double card;
+            try
+            {
+                card = await TimeAsync(true).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not (OperationCanceledException or IOException))
+            {
+                gpu.Failed(ex);
+                throw;
+            }
 
             if (!SpeechEngine.GpuFound)
             {
@@ -897,7 +907,7 @@ public sealed class FixQueue(
             }
 
             var processor = await TimeAsync(false).ConfigureAwait(false);
-            gpu.Write(new GpuChoice.Speed(ModelStore.Chosen.Id, card, processor, null));
+            gpu.Measured(card, processor);
             logger.LogInformation("Listening to a minute of audio takes {Gpu} s on the graphics card and {Cpu} s on the processor", card, processor);
         }
         catch (Exception ex)
@@ -921,14 +931,25 @@ public sealed class FixQueue(
 
         lock (First)
         {
-            SpeechEngine.AllowGpu = Plugin.Instance?.Configuration.Processor != "cpu" && gpu.Read().GpuProblem is null;
-            SpeechEngine.GpuInUse = busy => (busy ? (Action)GpuChoice.MarkBusy : GpuChoice.ClearBusy)();
+            SpeechEngine.AllowGpu = gpu.MayLoad();
+            SpeechEngine.GpuInUse = busy =>
+            {
+                if (busy)
+                {
+                    GpuChoice.MarkBusy(false);
+                }
+                else
+                {
+                    GpuChoice.ClearBusy();
+                }
+            };
+            SpeechEngine.GpuWorked = gpu.Worked;
             if (SpeechEngine.Loaded || !SpeechEngine.AllowGpu)
             {
                 return Engine(null, false);
             }
 
-            GpuChoice.MarkBusy();
+            GpuChoice.MarkBusy(true);
             try
             {
                 return Engine(null, false);
