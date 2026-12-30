@@ -131,7 +131,7 @@ The speech engine uses Vulkan, which works with Intel, NVIDIA and AMD cards. In 
 
 A virtual machine that hides AVX2 from its programs, as Proxmox's default processor types do, can use the card too. Giving it the processor type `host` still makes everything that runs on the processor faster.
 
-Without a usable card, or if its driver fails, the processor does the work. If the card gives an error or a driver takes Jellyfin down, the plugin uses the processor for a while and then tries the card again by itself: 10 minutes after an error and an hour after a crash, and later each time it goes wrong again (at most a week). **Try the graphics card again** does it right away. Restarting Jellyfin normally doesn't count as a problem.
+Without a usable card, or if its driver fails, the processor does the work. If the card gives an error or a driver takes Jellyfin down, the plugin uses the processor for a while and then tries the card again by itself: 10 minutes after an error and an hour after a crash, and later each time it goes wrong again (at most a week). **Try the graphics card again** does it right away. When **Turn speech into text on** is set to the processor, the card is never tried. Restarting Jellyfin normally doesn't count as a problem.
 
 ## Build
 

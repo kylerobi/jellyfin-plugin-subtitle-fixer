@@ -95,6 +95,9 @@ public sealed class SpeechEngine : IDisposable
     /// <summary>Gets a value indicating whether this start of Jellyfin already looked for a graphics card and found none it can use.</summary>
     public static bool NoGpu => _loaded && !GpuFound;
 
+    /// <summary>Gets a value indicating whether the graphics drivers weren't allowed to be loaded, so only a restart can bring the card back.</summary>
+    public static bool Skipped => _loaded && !AllowGpu;
+
     /// <summary>Gets a value indicating whether this computer can run the speech engine that comes with the plugin.</summary>
     public static bool Supported => OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64;
 
