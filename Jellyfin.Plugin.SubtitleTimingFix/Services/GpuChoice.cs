@@ -19,7 +19,7 @@ public sealed class GpuChoice
             // Left over from before this start of Jellyfin.
             Write(new Speed(ModelStore.Chosen.Id, null, null, "Jellyfin stopped while the graphics card was in use, so the processor is used from now on."));
             File.Delete(BusyPath);
-            _logger.LogWarning("Jellyfin stopped while the graphics card was in use. Subtitle Timing Fix uses the processor from now on");
+            _logger.LogWarning("Jellyfin stopped while the graphics card was in use. Subtitle Fixer uses the processor from now on");
         }
     }
 
