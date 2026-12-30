@@ -11,7 +11,7 @@ namespace Jellyfin.Plugin.SubtitleTimingFix.Api;
 [ApiController]
 [Authorize]
 [Route("SubtitleTimingFix")]
-public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, AudioReader audio, ModelStore models, GpuChoice gpu, BulkSync sync) : ControllerBase
+public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, AudioReader audio, ModelStore models, GpuChoice gpu, BulkSync sync, EpisodeMover mover) : ControllerBase
 {
     private const string Admin = "RequiresElevation";
 
@@ -22,6 +22,9 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
     public sealed record MoveBody([Required] string Id, [Range(0.8, 1.25)] double Scale, [Range(-7200, 7200)] double Offset);
 
     public sealed record KeyBody([Required] string Key);
+
+    /// <summary>One subtitle file from the list, or all that can be moved when there's no key.</summary>
+    public sealed record FailureBody(string? Key);
 
     /// <summary>What to sync: a series or season, or everything when All is set.</summary>
     public sealed record SyncBody(Guid? ItemId, bool All, bool Embedded, bool Again, bool Wait = true);
@@ -64,6 +67,7 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
                 t.Stream.Language,
                 t.Stream.Index,
                 SourceId = t.Source.Id,
+                CanDelete = IsAdmin && t.Stream.IsExternal,
                 Key = IsAdmin ? t.Key : null // has the file's path in it
             })
         });
@@ -118,12 +122,13 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
         return Ok(new
         {
             SpeechEngine.Supported,
-            Model = new { model.Id, model.Megabytes, Ready = System.IO.File.Exists(ModelStore.PathOf(model)), models.Progress, models.Error },
-            Speed = new { speed.Gpu, speed.Cpu, speed.GpuProblem, SpeechEngine.NoGpu },
+            Model = new { model.Id, model.Megabytes, Ready = ModelStore.Find(model) is not null, models.Progress, models.Error },
+            Speed = new { speed.Gpu, speed.Cpu, speed.GpuProblem, SpeechEngine.NoGpu, SpeechEngine.Skipped, Off = Plugin.Instance?.Configuration.Processor == "cpu", Retry = gpu.Retry() },
             Together = queue.TogetherInfo(),
             Failures = store.Failures(),
             Looking = !looking.IsCompleted,
-            Retry = queue.Retry is { } r ? new { r.Total, r.Done, r.Fixed, r.Running, r.Stopped } : null
+            Retry = queue.Retry is { } r ? new { r.Total, r.Done, r.Fixed, r.Running, r.Stopped } : null,
+            Moving = mover.State
         });
     }
 
@@ -174,8 +179,8 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
             Total = found.Count,
             KeepDays = Plugin.Instance?.Configuration.KeepDays ?? 0,
             Megabytes = Math.Round(store.OriginalsSize() / 1e6, 1),
-            Syncs = all.Where(c => c.SyncId is not null).GroupBy(c => c.SyncId).Take(20).Select(g => new { Id = g.Key, Name = g.First().SyncName, Count = g.Count(), g.First().When }),
-            Changes = found.Skip(start).Take(100).Select(c => new { c.Id, c.ItemId, c.Path, c.Title, c.TrackName, c.ByHand, New = c.SyncName is not null && c.SyncId is null, c.When, Message = FixQueue.DescribeMove(c) })
+            Syncs = all.Where(c => c.SyncId is not null).GroupBy(c => c.SyncId).Take(20).Select(g => new { Id = g.Key, Name = g.First().SyncName, Count = g.Count(), g.First().When, Move = g.Any(c => c.Note is not null) }),
+            Changes = found.Skip(start).Take(100).Select(c => new { c.Id, c.ItemId, c.Path, c.Title, c.TrackName, c.ByHand, New = c.SyncName is not null && c.SyncId is null, c.When, c.Deleted, Message = FixQueue.DescribeMove(c) })
         });
     }
 
@@ -312,6 +317,95 @@ public class SubtitleTimingFixController(SubtitleStore store, FixQueue queue, Au
         {
             return UnprocessableEntity(new { ex.Message });
         }
+    }
+
+    /// <summary>A small piece of the video, to compare with the subtitles.</summary>
+    [Authorize(Policy = Admin)]
+    [HttpGet("Items/{itemId}/Clip")]
+    public async Task<ActionResult> Clip(
+        [FromRoute] Guid itemId, [FromQuery, Required] string id, [FromQuery, Range(0, 360000)] double start, [FromQuery, Range(1, 60)] double length, CancellationToken cancellationToken)
+    {
+        if (Track(itemId, id) is not { } track || track.Source.MediaStreams.FirstOrDefault(s => s.Type == MediaStreamType.Video && !s.IsExternal) is not { } picture)
+        {
+            return NotFound();
+        }
+
+        try
+        {
+            Response.Headers.CacheControl = "no-store";
+            int? voice = queue.PickAudio(track) is { } sound ? track.IndexInFile(sound) : null;
+            return File(await audio.ClipAsync(track.Source.Path, track.IndexInFile(picture), voice, start, length, cancellationToken).ConfigureAwait(false), "video/mp4");
+        }
+        catch (IOException ex)
+        {
+            return UnprocessableEntity(new { ex.Message });
+        }
+    }
+
+    /// <summary>What the plugin hears in a piece of the video.</summary>
+    [Authorize(Policy = Admin)]
+    [HttpGet("Items/{itemId}/Heard")]
+    public async Task<ActionResult> Heard([FromRoute] Guid itemId, [FromQuery, Required] string id, [FromQuery, Range(0, 360000)] double start, CancellationToken cancellationToken)
+    {
+        if (Track(itemId, id) is not { } track)
+        {
+            return NotFound();
+        }
+
+        try
+        {
+            Response.Headers.CacheControl = "no-store";
+            return Ok(new { Text = await queue.HeardAsync(track, start, 30, cancellationToken).ConfigureAwait(false) });
+        }
+        catch (IOException ex)
+        {
+            return UnprocessableEntity(new { ex.Message });
+        }
+    }
+
+    /// <summary>Deletes a subtitle file next to a video. It can be undone from the history.</summary>
+    [Authorize(Policy = Admin)]
+    [HttpPost("Items/{itemId}/Delete")]
+    public ActionResult Delete([FromRoute] Guid itemId, [FromBody] TrackBody body)
+    {
+        if (Track(itemId, body.Id) is not { } track)
+        {
+            return NotFound();
+        }
+
+        return store.Delete(track, UserId ?? Guid.Empty) is { } problem ? Conflict(new { Message = problem }) : NoContent();
+    }
+
+    /// <summary>Deletes all subtitle files in the list that belong to another video.</summary>
+    [Authorize(Policy = Admin)]
+    [HttpPost("Admin/Failures/Move")]
+    public ActionResult MoveToEpisode([FromBody] FailureBody? body)
+        => mover.Start(body?.Key, UserId ?? Guid.Empty) ? NoContent() : Conflict(new { Message = "Subtitles are being moved already. Try again in a moment." });
+
+    [HttpPost("Admin/Failures/DeleteWrong")]
+    public ActionResult DeleteWrong()
+    {
+        var (deleted, left) = (0, 0);
+        string? problem = null;
+        foreach (var failure in store.Failures().Where(f => f.Wrong))
+        {
+            if (store.FindVideo(failure.ItemId, null) is not { } video || store.Tracks(video).FirstOrDefault(t => t.Key == failure.Key) is not { } track)
+            {
+                continue; // gone already
+            }
+
+            if (store.Delete(track, UserId ?? Guid.Empty) is { } why)
+            {
+                left++;
+                problem = why;
+            }
+            else
+            {
+                deleted++;
+            }
+        }
+
+        return Ok(new { Message = $"{deleted} subtitle {(deleted == 1 ? "file was" : "files were")} deleted. You can undo that in the History tab." + (left == 0 ? string.Empty : $" {left} couldn't be deleted: {problem}") });
     }
 
     /// <summary>Moves a track the way the administrator worked out by hand.</summary>

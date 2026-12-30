@@ -23,7 +23,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// <summary>Gets the folder for the speech model, the kept originals and the lists. It survives plugin updates.</summary>
     public static string DataFolder { get; private set; } = string.Empty;
 
-    public override string Name => "Subtitle Timing Fix";
+    public override string Name => "Subtitle Fixer";
 
     public override string Description => "Moves subtitles that are too early or too late to the right time by listening to the audio.";
 
@@ -36,7 +36,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
             new PluginPageInfo
             {
                 Name = Name,
-                DisplayName = "Subtitle Timing Fix",
+                DisplayName = "Subtitle Fixer",
                 EmbeddedResourcePath = $"{GetType().Namespace}.Web.configPage.html",
                 EnableInMainMenu = true,
                 MenuIcon = "subtitles"

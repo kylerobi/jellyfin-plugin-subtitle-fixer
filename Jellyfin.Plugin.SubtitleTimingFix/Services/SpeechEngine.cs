@@ -23,8 +23,11 @@ public sealed class SpeechEngine : IDisposable
     private static readonly Lock LoadLock = new();
     private static bool _loaded;
 
-    /// <summary>One at a time on the graphics card: together they aren't faster, and each needs memory there.</summary>
-    private static readonly SemaphoreSlim GpuLane = new(1, 1);
+    /// <summary>
+    /// One at a time on the graphics card: together they aren't faster, and each needs memory there. Live Subtitles takes
+    /// turns with the same one. Each plugin has its own copy of this class, so it's kept where both can find it.
+    /// </summary>
+    private static readonly SemaphoreSlim GpuLane = SharedLane();
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<SpeechEngine, string> Busy = new();
     private static volatile bool _sawGpu;
@@ -80,6 +83,9 @@ public sealed class SpeechEngine : IDisposable
     /// <summary>Gets or sets what to call when the graphics card is about to be used (true) and when that's over (false).</summary>
     public static Action<bool>? GpuInUse { get; set; }
 
+    /// <summary>Gets or sets what to call when the graphics card did its work without a problem.</summary>
+    public static Action? GpuWorked { get; set; }
+
     /// <summary>Gets a value indicating whether the engine's libraries are loaded, graphics drivers included.</summary>
     public static bool Loaded => _loaded;
 
@@ -89,8 +95,14 @@ public sealed class SpeechEngine : IDisposable
     /// <summary>Gets a value indicating whether this start of Jellyfin already looked for a graphics card and found none it can use.</summary>
     public static bool NoGpu => _loaded && !GpuFound;
 
+    /// <summary>Gets a value indicating whether the graphics drivers weren't allowed to be loaded, so only a restart can bring the card back.</summary>
+    public static bool Skipped => _loaded && !AllowGpu;
+
     /// <summary>Gets a value indicating whether this computer can run the speech engine that comes with the plugin.</summary>
     public static bool Supported => OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64;
+
+    /// <summary>Gets the two-letter code of the language of the last words, when it was asked to find that out ("auto").</summary>
+    public string? Language { get; private set; }
 
     /// <summary>When someone speaks, in seconds from the start of the samples.</summary>
     public IReadOnlyList<Speech> FindSpeech(float[] samples)
@@ -110,10 +122,31 @@ public sealed class SpeechEngine : IDisposable
             return []; // too short for whisper.cpp to time words in, see below
         }
 
+        return await TakeTurnAsync(() => RecognizeAsync(samples, language, cancellationToken), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The two-letter code of the language that is spoken, or null when it isn't known.</summary>
+    /// <param name="samples">At most 30 seconds of audio.</param>
+    /// <param name="cancellationToken">Stops waiting for the graphics card.</param>
+    public Task<string?> LanguageAsync(float[] samples, CancellationToken cancellationToken)
+        => TakeTurnAsync(
+            async () =>
+            {
+                var processor = Words().CreateBuilder().WithThreads(_threads).Build();
+                await using (processor.ConfigureAwait(false))
+                {
+                    return processor.DetectLanguage(samples);
+                }
+            },
+            cancellationToken);
+
+    /// <summary>Only one at a time uses the graphics card.</summary>
+    private async Task<T> TakeTurnAsync<T>(Func<Task<T>> work, CancellationToken cancellationToken)
+    {
         if (!_useGpu)
         {
             Busy[this] = "cpu";
-            return await RecognizeAsync(samples, language, cancellationToken).ConfigureAwait(false);
+            return await work().ConfigureAwait(false);
         }
 
         await GpuLane.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -122,11 +155,16 @@ public sealed class SpeechEngine : IDisposable
             Busy[this] = GpuFound ? "gpu" : "cpu";
             _sawGpu = _words is not null && GpuFound; // it's only said when the model is loaded
             GpuInUse?.Invoke(true);
-            var words = await RecognizeAsync(samples, language, cancellationToken).ConfigureAwait(false);
+            var result = await work().ConfigureAwait(false);
 
             // A Vulkan loader without a working driver only shows here: whisper.cpp then uses the processor.
             GpuFound = _sawGpu;
-            return words;
+            if (GpuFound)
+            {
+                GpuWorked?.Invoke();
+            }
+
+            return result;
         }
         finally
         {
@@ -135,14 +173,15 @@ public sealed class SpeechEngine : IDisposable
         }
     }
 
+    private WhisperFactory Words() => _words ??= WhisperFactory.FromPath(
+        _modelPath ?? throw new InvalidOperationException("No speech model."),
+        new WhisperFactoryOptions { UseGpu = _useGpu, UseDtwTimeStamps = true, HeadsPreset = _heads });
+
     private async Task<IReadOnlyList<HeardWord>> RecognizeAsync(ReadOnlyMemory<float> samples, string language, CancellationToken cancellationToken)
     {
-        _words ??= WhisperFactory.FromPath(
-            _modelPath ?? throw new InvalidOperationException("No speech model."),
-            new WhisperFactoryOptions { UseGpu = _useGpu, UseDtwTimeStamps = true, HeadsPreset = _heads });
-
         var words = new List<HeardWord>();
-        var processor = _words.CreateBuilder()
+        Language = null;
+        var processor = Words().CreateBuilder()
             .WithLanguage(WhisperFactory.GetSupportedLanguages().Contains(language) ? language : "auto")
             .WithThreads(_threads)
             .WithNoContext()
@@ -159,6 +198,7 @@ public sealed class SpeechEngine : IDisposable
             await foreach (var segment in processor.ProcessAsync(samples, cancellationToken).ConfigureAwait(false))
             {
                 AddWords(segment, words);
+                Language = segment.Language is { Length: > 0 } heard ? heard : null;
             }
         }
 
@@ -236,6 +276,21 @@ public sealed class SpeechEngine : IDisposable
         }
 
         Flush();
+    }
+
+    private static SemaphoreSlim SharedLane()
+    {
+        const string Name = "KyleRobi.SpeechGpuLane"; // the same in Live Subtitles
+        lock (AppDomain.CurrentDomain)
+        {
+            if (AppDomain.CurrentDomain.GetData(Name) is not SemaphoreSlim lane)
+            {
+                lane = new SemaphoreSlim(1, 1);
+                AppDomain.CurrentDomain.SetData(Name, lane);
+            }
+
+            return lane;
+        }
     }
 
     private static void Load(string voiceModelPath, string libraryFolder)

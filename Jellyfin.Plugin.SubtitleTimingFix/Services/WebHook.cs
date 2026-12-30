@@ -80,7 +80,7 @@ public class WebHook(IServerConfigurationManager serverConfig, ILogger<WebHook> 
             catch (Exception ex)
             {
                 // Never break the web client because of this plugin.
-                logger.LogError(ex, "Subtitle Timing Fix couldn't add its script to the web client");
+                logger.LogError(ex, "Subtitle Fixer couldn't add its script to the web client");
             }
         }
 

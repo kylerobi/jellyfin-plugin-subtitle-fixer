@@ -1,5 +1,5 @@
 /*
- * Subtitle Timing Fix: lets people ask for subtitles to be moved to the right time.
+ * Subtitle Fixer: lets people ask for subtitles to be moved to the right time.
  * The option is in Jellyfin Enhanced's "Report an issue" window, under Subtitles. Where that window isn't offered, it's in
  * the menu (⋮) of the episode or movie. The video player's subtitle menu has it too, and shows the moved subtitles right away.
  */
@@ -330,7 +330,7 @@
                 return !!playback;
             });
         } catch (e) {
-            console.warn('Subtitle Timing Fix: the player can\'t be reached', e);
+            console.warn('Subtitle Fixer: the player can\'t be reached', e);
         }
         return playback;
     }
@@ -495,7 +495,7 @@
                 var shift = byId(tracks, track.Id).Index - track.Index;
                 return show(id, byId(tracks, job.TrackId), track, shift);
             }).catch(function (e) {
-                console.warn('Subtitle Timing Fix:', e);
+                console.warn('Subtitle Fixer:', e);
                 return false;
             }).then(function (shown) {
                 box.say(job.Moved + (shown ? '' : later), false, 15);

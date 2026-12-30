@@ -70,6 +70,7 @@ public sealed partial class SubtitleDocument
         }
 
         doc._cues.Sort((a, b) => a.Start.CompareTo(b.Start));
+        doc.LeaveOutRepeated();
         return doc;
     }
 
@@ -231,6 +232,48 @@ public sealed partial class SubtitleDocument
         var said = SpeakerName().Replace(Described().Replace(plain, " "), string.Empty).Trim();
         var spoken = !sign && !music && said.Any(char.IsLetterOrDigit);
         _cues.Add(new Cue(start, end, spoken ? said : plain, spoken, plain.TrimStart('-', '–', ' ') is ['[' or '(' or '（' or '【', ..]));
+    }
+
+    /// <summary>
+    /// TV captions often roll up: every line shows the one before it again, above the new one. Only the new one is said when
+    /// the line appears. The same text can also be there twice, once more as an outline or for the next bit of an effect.
+    /// </summary>
+    private void LeaveOutRepeated()
+    {
+        const double Touching = 0.1;
+        var shown = _cues.ToList();
+        for (var i = 1; i < shown.Count; i++)
+        {
+            if (!shown[i].Spoken)
+            {
+                continue;
+            }
+
+            var text = shown[i].Text.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            var said = 0;
+            for (var j = i - 1; j >= 0 && j >= i - 4; j--)
+            {
+                if (shown[j].End < shown[i].Start - Touching || !shown[j].Spoken)
+                {
+                    continue;
+                }
+
+                // The longest end of the line before that this one starts with.
+                var before = shown[j].Text.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+                for (var n = Math.Min(before.Length, text.Length); n > said; n--)
+                {
+                    if (before.AsSpan(before.Length - n).SequenceEqual(text.AsSpan(0, n)))
+                    {
+                        said = n;
+                    }
+                }
+            }
+
+            if (said > 0)
+            {
+                _cues[i] = said == text.Length ? shown[i] with { Spoken = false } : shown[i] with { Text = string.Join('\n', text[said..]) };
+            }
+        }
     }
 
     /// <summary>The bytes behind a piece of the file as readable text.</summary>

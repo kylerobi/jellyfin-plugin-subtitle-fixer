@@ -17,7 +17,7 @@ public abstract class RunningTask(IHostApplicationLifetime lifetime) : ISchedule
 
     public abstract string Description { get; }
 
-    public string Category => "Subtitle Timing Fix";
+    public string Category => "Subtitle Fixer";
 
     /// <summary>Gets a value indicating whether there is work to show.</summary>
     internal abstract bool Busy { get; }
@@ -91,7 +91,7 @@ public sealed class SyncTask(BulkSync sync, IHostApplicationLifetime lifetime) :
 
     public override string Key => "SubtitleTimingFixSync";
 
-    public override string Description => "Runs while Subtitle Timing Fix syncs a season, a show or everything. When you start it here, it carries on with a stopped sync, or checks all new and changed subtitles in the library.";
+    public override string Description => "Runs while Subtitle Fixer syncs a season, a show or everything. When you start it here, it carries on with a stopped sync, or checks all new and changed subtitles in the library.";
 
     internal override bool Busy => sync.Busy;
 
@@ -117,7 +117,7 @@ public sealed class RetryTask(FixQueue queue, IHostApplicationLifetime lifetime)
 
     public override string Key => "SubtitleTimingFixRetry";
 
-    public override string Description => "Tries all subtitles again that Subtitle Timing Fix couldn't match. The same as Try all again on its settings page.";
+    public override string Description => "Tries all subtitles again that Subtitle Fixer couldn't match. The same as Try all again on its settings page.";
 
     internal override bool Busy => queue.Retry is { Running: true };
 

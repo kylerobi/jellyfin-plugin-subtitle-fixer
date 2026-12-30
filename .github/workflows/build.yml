@@ -274,7 +274,7 @@ jobs:
           # Use the manifest script from the beta commit, so a fix to it works before it reaches main.
           git fetch -q --depth=1 origin "$GITHUB_SHA"
           git show "$GITHUB_SHA:scripts/update_manifest.py" > "$RUNNER_TEMP/update_manifest.py"
-          # The beta catalog shows the description from the beta commit too.
+          # The beta catalog shows the name and description from the beta commit too.
           git show "$GITHUB_SHA:manifest.json" > "$RUNNER_TEMP/details.json"
           python3 -I "$RUNNER_TEMP/update_manifest.py" manifest-beta.json \
             --details "$RUNNER_TEMP/details.json" \

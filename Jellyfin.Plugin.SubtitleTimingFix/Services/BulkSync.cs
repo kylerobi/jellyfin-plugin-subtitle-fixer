@@ -164,6 +164,20 @@ public sealed class BulkSync(
         }
     }
 
+    /// <summary>Whether any of these videos is being checked or still has its turn coming, so more can become known about it soon.</summary>
+    public bool Expects(IReadOnlySet<Guid> videos)
+    {
+        lock (_lock)
+        {
+            if (_new.Any(n => !n.Value.Unread && videos.Contains(n.Key)))
+            {
+                return true;
+            }
+
+            return _saved.Current is { } sync && (_items.Count == 0 || Enumerable.Range(sync.Position, Math.Max(0, _items.Count - sync.Position)).Any(i => !sync.Ahead.Contains(i) && videos.Contains(_items[i])));
+        }
+    }
+
     /// <summary>What the settings page shows.</summary>
     public object Status()
     {
@@ -728,7 +742,7 @@ public sealed class BulkSync(
     /// <summary>Gets the speech model before starting, so most subtitles can be done in one go. Goes on without it if that fails.</summary>
     private async Task ModelAsync(Active active, CancellationToken cancellationToken)
     {
-        if (_modelFailed || File.Exists(ModelStore.PathOf(ModelStore.Chosen)))
+        if (_modelFailed || ModelStore.Find(ModelStore.Chosen) is not null)
         {
             return;
         }

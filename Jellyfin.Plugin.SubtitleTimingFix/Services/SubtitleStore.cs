@@ -2,7 +2,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Jellyfin.Plugin.SubtitleTimingFix.Timing;
+using Jellyfin.Data.Enums;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.IO;
 using MediaBrowser.Controller.Providers;
@@ -48,10 +50,33 @@ public sealed record Track(Video Item, MediaSourceInfo Source, MediaStream Strea
 public sealed record Change(
     Guid Id, Guid ItemId, string Title, string TrackName, string Path, bool Created, string? LinkTarget, string Written,
     double Scale, double Offset, bool ByWords, bool ByHand, Guid UserId, DateTime When, Guid? SyncId = null, string? SyncName = null,
-    double? OffsetEnd = null);
+    double? OffsetEnd = null, bool Deleted = false, string? Note = null);
 
-/// <summary>A track that couldn't be matched, for an administrator to do by hand.</summary>
-public sealed record Failure(string Key, Guid ItemId, string Title, string TrackName, string Reason, DateTime When);
+/// <summary>
+/// A track that couldn't be matched, for an administrator to do by hand. Wrong means it belongs to another video: the episode
+/// Home, when that was found. New means that the check of new videos found it. Owner is the file for this video, which is with another episode. Content tells whether the file is still the one that was listened for.
+/// </summary>
+public sealed record Failure(
+    string Key, Guid ItemId, string Title, string TrackName, string Reason, DateTime When, bool Wrong = false,
+    Guid? HomeId = null, string? HomeName = null, string? Content = null, string? OwnerKey = null, Guid? OwnerId = null, string? OwnerName = null, bool New = false)
+{
+    /// <summary>Gets a value indicating whether it's known where this file goes, or where the right one is.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool CanMove => HomeId is not null || OwnerKey is not null;
+
+    /// <summary>Gets the subtitle file, or a number for subtitles inside the video.</summary>
+    public string File => Key.Split('/', 3)[^1];
+}
+
+/// <summary>What happens to one file when subtitles are moved between episodes.</summary>
+/// <param name="Path">The file.</param>
+/// <param name="Item">The video it's next to.</param>
+/// <param name="Title">That video's name.</param>
+/// <param name="TrackName">What the subtitles are called.</param>
+/// <param name="Content">What it gets, or null when it's only taken away.</param>
+/// <param name="Expected">What is in it now, as Hash gives it, or null when there's nothing.</param>
+/// <param name="Note">For the history.</param>
+public sealed record FileMove(string Path, BaseItem Item, string Title, string TrackName, byte[]? Content, string? Expected, string Note);
 
 /// <summary>Finds, reads and writes subtitle files, and keeps every original so a change can be undone.</summary>
 public sealed class SubtitleStore(
@@ -93,6 +118,17 @@ public sealed class SubtitleStore(
             .SelectMany(s => s.MediaStreams.Where(m => m.Type == MediaStreamType.Subtitle && CanMove(m)).Select(m => new Track(video, s, m)))
             .ToList();
 
+    /// <summary>The other episodes of the same season, the closest numbers first.</summary>
+    public IEnumerable<Video> Neighbors(Episode episode)
+        => library.GetItemList(new InternalItemsQuery { ParentId = episode.SeasonId, IncludeItemTypes = [BaseItemKind.Episode], IsVirtualItem = false, Recursive = true })
+            .OfType<Episode>()
+            .Where(e => e.Id != episode.Id && episode.SeasonId != Guid.Empty && e is { IsFileProtocol: true, IsShortcut: false })
+            .OrderBy(e => Math.Abs((e.IndexNumber ?? 9999) - (episode.IndexNumber ?? 0)));
+
+    /// <summary>The video's file, the first one when there are several versions.</summary>
+    public MediaSourceInfo? Source(Video video)
+        => sources.GetStaticMediaSources(video, false).FirstOrDefault(s => s.Protocol == MediaProtocol.File && !string.IsNullOrEmpty(s.Path));
+
     /// <summary>Whether Jellyfin has looked inside the file yet.</summary>
     public bool IsRead(Video video) => sources.GetStaticMediaSources(video, false).Any(s => s.MediaStreams.Any(m => m.Type is MediaStreamType.Video or MediaStreamType.Audio));
 
@@ -127,6 +163,11 @@ public sealed class SubtitleStore(
     /// <summary>Writes the moved subtitles. An external file is replaced; embedded ones get a new file, since the video isn't touched.</summary>
     public async Task<Change> SaveAsync(Track track, byte[] original, Alignment alignment, bool byHand, Guid userId, CancellationToken cancellationToken, SyncRequest? sync = null)
     {
+        if (track.Stream.IsExternal && !File.Exists(track.Stream.Path))
+        {
+            throw new IOException("These subtitles were deleted meanwhile.");
+        }
+
         var document = SubtitleDocument.Parse(original);
         var moved = document.Retime(alignment.Apply);
         var path = Target(track);
@@ -170,6 +211,204 @@ public sealed class SubtitleStore(
         return change;
     }
 
+    /// <summary>Deletes a subtitle file. A copy is kept for as long as fixes are, so it can be undone. Returns why not, or null when it worked.</summary>
+    public string? Delete(Track track, Guid userId)
+    {
+        if (!track.Stream.IsExternal)
+        {
+            return "These subtitles are inside the video file, so they can't be deleted here.";
+        }
+
+        var path = track.Stream.Path;
+        var id = Guid.NewGuid();
+        lock (_lock)
+        {
+            var state = Load();
+            try
+            {
+                if (File.Exists(path))
+                {
+                    var link = new FileInfo(path).LinkTarget;
+                    Directory.CreateDirectory(Path.GetDirectoryName(BackupPath(id))!);
+                    File.WriteAllBytes(BackupPath(id), File.ReadAllBytes(path));
+                    Remove(path);
+                    state.Changes.Add(new Change(id, track.Item.Id, track.Title, track.Name, path, false, link, string.Empty, 1, 0, false, false, userId, DateTime.UtcNow, Deleted: true));
+                }
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                File.Delete(BackupPath(id));
+                logger.LogError(ex, "Couldn't delete {Path}", path);
+                return "Jellyfin isn't allowed to delete files in this video's folder.";
+            }
+
+            // Several versions of a video can share a file.
+            state.Failures.RemoveAll(f => f.Key.EndsWith("/" + path, StringComparison.Ordinal));
+            state.ByHand!.Remove(path);
+            Forget(state);
+            Save(state);
+        }
+
+        Refresh(track.Item, true);
+        logger.LogInformation("Deleted the subtitles of {Title} ({Track}): {Path}", track.Title, track.Name, path);
+        return null;
+    }
+
+    /// <summary>
+    /// Moves subtitle files between episodes: all of it, or nothing. Every file that changes gets its own entry in the history,
+    /// with a copy of what was in it.
+    /// </summary>
+    /// <returns>Why not, or null when it worked.</returns>
+    public string? Move(IReadOnlyList<FileMove> moves, SyncRequest sync)
+    {
+        var done = new List<Change>();
+        string? problem = null;
+        lock (_lock)
+        {
+            var state = Load();
+            try
+            {
+                foreach (var move in moves)
+                {
+                    if ((File.Exists(move.Path) ? Hash(File.ReadAllBytes(move.Path)) : null) != move.Expected)
+                    {
+                        return "The subtitle files were changed meanwhile, so nothing was moved. Try again.";
+                    }
+                }
+
+                // First all that is written, so nothing is ever only in memory.
+                foreach (var move in moves.OrderBy(m => m.Content is null))
+                {
+                    var id = Guid.NewGuid();
+                    var exists = move.Expected is not null;
+                    if (exists)
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(BackupPath(id))!);
+                        File.WriteAllBytes(BackupPath(id), File.ReadAllBytes(move.Path));
+                    }
+
+                    var change = new Change(
+                        id, move.Item.Id, move.Title, move.TrackName, move.Path, !exists, exists ? new FileInfo(move.Path).LinkTarget : null,
+                        move.Content is null ? string.Empty : Hash(move.Content), 1, 0, false, false, sync.UserId, DateTime.UtcNow, sync.Id, sync.Name,
+                        Deleted: move.Content is null, Note: move.Note);
+                    done.Add(change);
+                    if (move.Content is not null)
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(move.Path)!);
+                        Replace(move.Path, move.Content);
+                    }
+                    else
+                    {
+                        Remove(move.Path);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                logger.LogError(ex, "Couldn't move subtitles between episodes");
+                problem = "Jellyfin isn't allowed to write in these videos' folders, so nothing was moved.";
+                foreach (var change in done.AsEnumerable().Reverse())
+                {
+                    try
+                    {
+                        if (!change.Created && (!File.Exists(change.Path) || Hash(File.ReadAllBytes(change.Path)) == change.Written))
+                        {
+                            Replace(change.Path, File.ReadAllBytes(BackupPath(change.Id)));
+                        }
+                        else if (change.Created && File.Exists(change.Path))
+                        {
+                            Remove(change.Path);
+                        }
+
+                        File.Delete(BackupPath(change.Id));
+                    }
+                    catch (Exception again) when (again is UnauthorizedAccessException or IOException)
+                    {
+                        logger.LogError(again, "Couldn't put back {Path}; its original is {Backup}", change.Path, BackupPath(change.Id));
+                    }
+                }
+            }
+
+            if (problem is null)
+            {
+                state.Changes.AddRange(done);
+                foreach (var move in moves)
+                {
+                    state.Failures.RemoveAll(f => f.File == move.Path);
+                    state.ByHand!.Remove(move.Path);
+                    logger.LogInformation("{Note} {Path}", move.Note, move.Path);
+                }
+
+                Forget(state);
+                Save(state);
+            }
+        }
+
+        if (problem is null)
+        {
+            foreach (var move in moves.Where(m => m.Content is not null))
+            {
+                Written?.Invoke(move.Path);
+            }
+        }
+
+        return problem;
+    }
+
+    private void Remove(string path)
+    {
+        monitor.ReportFileSystemChangeBeginning(path);
+        try
+        {
+            File.Delete(path);
+        }
+        finally
+        {
+            monitor.ReportFileSystemChangeComplete(path, false);
+        }
+    }
+
+    /// <summary>Whether the last thing this plugin did to the file was moving it to this episode.</summary>
+    public bool WasMovedHere(string path)
+    {
+        lock (_lock)
+        {
+            return Load().Changes.Any(c => c.Path == path && c.Note is not null && !c.Deleted);
+        }
+    }
+
+    private static string? ReadHash(string path)
+    {
+        try
+        {
+            return File.Exists(path) ? Hash(File.ReadAllBytes(path)) : null;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The file's content when it's still what was listened for, otherwise null.</summary>
+    public static byte[]? Unchanged(Failure failure)
+    {
+        try
+        {
+            var content = File.Exists(failure.File) ? File.ReadAllBytes(failure.File) : null;
+            return content is not null && Hash(content) == failure.Content ? content : null;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The folder where Jellyfin looks for this video's subtitles, of the same kind as the one the other file is in.</summary>
+    public string FolderLike(string file, string itsVideo, Video target, MediaSourceInfo source)
+        => Path.GetDirectoryName(file) == Path.GetDirectoryName(itsVideo) || library.GetLibraryOptions(target).SaveSubtitlesWithMedia
+            ? Path.GetDirectoryName(source.Path)!
+            : target.GetInternalMetadataPath();
+
     /// <summary>Raised with the path of a subtitle file that this plugin wrote or put back.</summary>
     public event Action<string>? Written;
 
@@ -187,6 +426,11 @@ public sealed class SubtitleStore(
             if (state.Changes.Last(c => c.Path == change.Path).Id != change.Id)
             {
                 return "These subtitles were changed again later. Undo the later change first.";
+            }
+
+            if (change.Deleted && File.Exists(change.Path))
+            {
+                return "There are new subtitles with the same file name, so the deleted ones weren't put back.";
             }
 
             if (File.Exists(change.Path) && Hash(File.ReadAllBytes(change.Path)) != change.Written)
@@ -225,7 +469,7 @@ public sealed class SubtitleStore(
 
         if (library.GetItemById(change.ItemId) is { } item)
         {
-            Refresh(item, change.Created);
+            Refresh(item, change.Created || change.Deleted);
         }
 
         if (File.Exists(change.Path))
@@ -364,13 +608,41 @@ public sealed class SubtitleStore(
         }
     }
 
-    public void AddFailure(Track track, string reason)
+    public void AddFailure(Track track, string reason, WrongVideoException? wrong = null, bool isNew = false)
     {
+        var content = wrong is not null && track.Stream.IsExternal ? ReadHash(track.Stream.Path) : null;
+
         lock (_lock)
         {
             var state = Load();
             state.Failures.RemoveAll(f => f.Key == track.Key);
-            state.Failures.Add(new Failure(track.Key, track.Item.Id, track.Title, track.Name, reason, DateTime.UtcNow));
+            var failure = new Failure(track.Key, track.Item.Id, track.Title, track.Name, reason, DateTime.UtcNow, wrong is not null, content is null ? null : wrong?.Home?.Id, content is null ? null : wrong?.Home is null ? null : FixQueue.Label(wrong.Home), content,
+                content is null ? null : wrong?.Owner?.Key, wrong?.Owner?.Item.Id, wrong?.Owner is { } owner ? FixQueue.Label(owner.Item as Episode) : null, isNew);
+
+            // What was heard at one episode and is in this file tells where it belongs, also when this check couldn't.
+            if (failure.HomeId is null && track.Stream.IsExternal && state.Failures.LastOrDefault(f => f.Wrong && f.OwnerKey == failure.Key && f.ItemId != failure.ItemId) is { } needs
+                && library.GetItemById(needs.ItemId) is Episode home && ReadHash(track.Stream.Path) is { } hash)
+            {
+                failure = failure with
+                {
+                    Wrong = true, HomeId = home.Id, HomeName = FixQueue.Label(home), Content = hash,
+                    Reason = $"These subtitles are for {FixQueue.Label(home)}." + (failure.OwnerName is null ? string.Empty : $" The ones for this episode are with {failure.OwnerName}.")
+                };
+            }
+
+            state.Failures.Add(failure);
+            var at = failure.OwnerKey is null ? -1 : state.Failures.FindIndex(f => f.Key == failure.OwnerKey && f.HomeId is null && f.ItemId != failure.ItemId);
+            if (at >= 0 && ReadHash(state.Failures[at].File) is { } its && (state.Failures[at].Content ?? its) == its)
+            {
+                var name = FixQueue.Label(track.Item as Episode);
+                var other = state.Failures[at];
+                state.Failures[at] = other with
+                {
+                    Wrong = true, HomeId = track.Item.Id, HomeName = name, Content = its,
+                    Reason = $"These subtitles are for {name}." + (other.OwnerName is null ? string.Empty : $" The ones for this episode are with {other.OwnerName}.")
+                };
+            }
+
             if (state.Failures.Count > Kept)
             {
                 state.Failures.RemoveAt(0);
@@ -472,32 +744,35 @@ public sealed class SubtitleStore(
             return;
         }
 
-        _ = Task.Run(async () =>
-        {
-            await _refresh.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                await providers.RefreshFullItem(item, options, CancellationToken.None).ConfigureAwait(false);
-                foreach (var source in sources.GetStaticMediaSources(item, false))
-                {
-                    if (paths.GetSubtitleFolderPath(source.Id) is { } folder && Directory.Exists(folder))
-                    {
-                        Directory.Delete(folder, true);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "Couldn't refresh {Title}", item.Name);
-            }
-            finally
-            {
-                _refresh.Release();
-            }
-        });
+        _ = Task.Run(() => RefreshAsync(item));
     }
 
-    private static string Hash(byte[] content) => Convert.ToHexString(SHA256.HashData(content));
+    /// <summary>The same for when files were added or taken away. Ends when Jellyfin knows about them.</summary>
+    public async Task RefreshAsync(BaseItem item)
+    {
+        await _refresh.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await providers.RefreshFullItem(item, new MetadataRefreshOptions(new DirectoryService(fileSystem)), CancellationToken.None).ConfigureAwait(false);
+            foreach (var source in sources.GetStaticMediaSources(item, false))
+            {
+                if (paths.GetSubtitleFolderPath(source.Id) is { } folder && Directory.Exists(folder))
+                {
+                    Directory.Delete(folder, true);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Couldn't refresh {Title}", item.Name);
+        }
+        finally
+        {
+            _refresh.Release();
+        }
+    }
+
+    public static string Hash(byte[] content) => Convert.ToHexString(SHA256.HashData(content));
 
     private State Load()
     {

@@ -2,12 +2,106 @@
 <html lang="en">
 <head>
     <meta charset="utf-8">
-    <title>Subtitle Timing Fix</title>
+    <title>Subtitle Fixer</title>
 </head>
 <body>
 <div id="SubtitleTimingFixPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox,emby-select">
     <div data-role="content">
         <div class="content-primary">
+<!-- Asks for the Tabs and Menus plugin when it isn't there. Same block in every plugin of the catalog; its source is
+     docs/needs-tabs-and-menus.html in jellyfin-plugin-tabs-and-menus. Paste it at the top of the settings page, inside
+     its content-primary element, and set data-plugin to the plugin's name. -->
+<div class="needsTabsAndMenus" data-plugin="Subtitle Fixer" role="status" hidden style="border:1px solid #096b48;border-radius:.6em;padding:1em 1.2em;margin:0 0 1.5em;background:rgba(9,107,72,.18);"></div>
+<script>
+(function () {
+    var id = 'fbacd0b6fd464a05b0a42045d6a135b0';
+    var first = [2, 0, 0, 293]; // before this it was called Custom Tabs
+    var plain = function (guid) { return String(guid || '').replace(/-/g, '').toLowerCase(); };
+    var isNew = function (version) {
+        var parts = String(version || '').split('.').map(Number);
+        for (var i = 0; i < 4; i++) {
+            if ((parts[i] || 0) !== first[i]) { return (parts[i] || 0) > first[i]; }
+        }
+        return true;
+    };
+    var get = function (path) { return ApiClient.getJSON(ApiClient.getUrl(path)); };
+    var post = function (path, query) { return ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl(path, query) }); };
+
+    document.querySelectorAll('.needsTabsAndMenus:not([data-ready])').forEach(function (box) {
+        box.setAttribute('data-ready', '');
+        var plugin = box.getAttribute('data-plugin');
+        var show = function (text, label, action) {
+            box.replaceChildren();
+            var line = document.createElement('div');
+            line.textContent = text;
+            box.appendChild(line);
+            if (label) {
+                var button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'raised button-submit emby-button';
+                button.style.marginTop = '.8em';
+                button.textContent = label;
+                button.addEventListener('click', function () {
+                    button.disabled = true;
+                    button.textContent = 'One moment...';
+                    action().catch(function (error) {
+                        console.error('Tabs and Menus could not be installed', error);
+                        show('That didn\'t work. You can install Tabs and Menus from the catalog on the Dashboard\'s Plugins page instead.', 'Try again', action);
+                    });
+                });
+                box.appendChild(button);
+            }
+            box.hidden = false;
+        };
+        var restart = function () { show('Restart Jellyfin to finish the change to Tabs and Menus.'); };
+        var install = function () {
+            return get('Packages').then(function (packages) {
+                var found = null;
+                (packages || []).forEach(function (item) {
+                    if (plain(item.guid || item.Guid || item.id || item.Id) !== id) { return; }
+                    (item.versions || item.Versions || []).forEach(function (v) {
+                        if (!found && isNew(v.version || v.Version)) {
+                            found = { name: item.name || item.Name, version: v.version || v.Version, repository: v.repositoryUrl || v.RepositoryUrl };
+                        }
+                    });
+                });
+                if (!found) {
+                    show('Tabs and Menus isn\'t in your plugin catalogs. Add this repository on the Dashboard\'s Plugins page, then try again: '
+                        + 'https://raw.githubusercontent.com/kylerobi/jellyfin-plugin-repo/main/manifest.json', 'Try again', install);
+                    return null;
+                }
+                var query = { assemblyGuid: id, version: found.version };
+                if (found.repository) { query.repositoryUrl = found.repository; }
+                return post('Packages/Installed/' + encodeURIComponent(found.name), query).then(restart);
+            });
+        };
+
+        // Tabs and Menus is for Jellyfin 12 and newer.
+        get('System/Info/Public').then(function (server) {
+            return parseInt(server.Version, 10) < 12 ? null : get('Plugins');
+        }).then(function (plugins) {
+            if (!plugins) { return; }
+            var mine = plugins.filter(function (p) { return plain(p.Id) === id && p.Status !== 'Deleted'; });
+            var current = mine.filter(function (p) { return isNew(p.Version); });
+            var has = function (status) { return current.filter(function (p) { return p.Status === status; })[0]; };
+            if (has('Active')) { return; }
+            if (has('Restart')) { restart(); return; }
+            var off = has('Disabled');
+            if (off) {
+                show(plugin + ' is meant to run together with Tabs and Menus, which is turned off.', 'Turn on Tabs and Menus', function () {
+                    return post('Plugins/' + off.Id + '/' + off.Version + '/Enable').then(restart);
+                });
+            } else if (mine.length) {
+                show('Custom Tabs is now called Tabs and Menus, and ' + plugin + ' is meant to run together with it. Your tabs, images and settings are kept.',
+                    'Replace Custom Tabs with Tabs and Menus', install);
+            } else {
+                show(plugin + ' is meant to run together with Tabs and Menus, which edits Jellyfin\'s tabs and menus and keeps the pages of these plugins together in the Dashboard\'s menu. '
+                    + plugin + ' keeps working until you install it.', 'Install Tabs and Menus', install);
+            }
+        }).catch(function (error) { console.warn('Could not check for Tabs and Menus', error); });
+    });
+})();
+</script>
             <style>
                 #SubtitleTimingFixPage { --stf-green: #096b48; --stf-round: 8px; --stf-card: 1.2rem; }
                 #SubtitleTimingFixPage .stf-tabs { display: flex; gap: .2em; margin: 0 0 1.4em; border-bottom: 1px solid rgba(128,128,128,.3); overflow-x: auto; scrollbar-width: none; }
@@ -42,6 +136,13 @@
                 #SubtitleTimingFixPage .stf-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5em; margin: .6em 0; }
                 #SubtitleTimingFixPage .stf-bar button { margin: 0; }
                 #SubtitleTimingFixPage .stf-bar input { width: 7em; }
+                #SubtitleTimingFixPage .stf-row > .stf-actions { display: flex; flex-wrap: wrap; gap: .5em; }
+                #SubtitleTimingFixPage #Look { margin-top: 1.4em; scroll-margin-top: 6em; }
+                #SubtitleTimingFixPage #Look h3 { margin-top: 0; overflow-wrap: anywhere; }
+                #SubtitleTimingFixPage #Film { display: block; width: 100%; max-height: 22em; margin: .6em 0; border-radius: var(--stf-round); background: #000; }
+                #SubtitleTimingFixPage .stf-compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16em, 100%), 1fr)); gap: 1em; margin: 1em 0; }
+                #SubtitleTimingFixPage .stf-compare > div { padding: .7em .9em; border-radius: var(--stf-round); background: rgba(0,0,0,.25); overflow-wrap: anywhere; }
+                #SubtitleTimingFixPage .stf-compare p { margin: .4em 0 0; line-height: 1.5; }
                 #SubtitleTimingFixPage [hidden] { display: none !important; }
             </style>
 
@@ -112,8 +213,48 @@
                     <button is="emby-button" type="button" id="TryAll" class="raised emby-button stf-main">Try all again</button>
                     <button is="emby-button" type="button" id="StopAll" class="raised emby-button" hidden>Stop</button>
                 </div>
+                <div id="AllHome" class="stf-card stf-row" style="margin-bottom:.6em" hidden>
+                    <div style="flex:1 1 16em">
+                        <div id="AllHomeName"></div>
+                        <div id="AllHomeText" class="stf-small" role="status"></div>
+                    </div>
+                    <button is="emby-button" type="button" id="MoveAll" class="raised emby-button stf-main"></button>
+                </div>
+                <div id="AllWrong" class="stf-card stf-row" style="margin-bottom:.6em" hidden>
+                    <div style="flex:1 1 16em">
+                        <div id="AllWrongName"></div>
+                        <div class="stf-small">Changing their timing is no use. Preview one first if you want to be sure.</div>
+                    </div>
+                    <button is="emby-button" type="button" id="DeleteWrong" class="raised emby-button">Delete them</button>
+                </div>
                 <div id="Retried" class="stf-small" role="status" style="margin-bottom:.6em"></div>
                 <div id="Failures" class="stf-list"></div>
+
+            <div id="Look" class="stf-card" hidden>
+                <h3 id="LookTitle"></h3>
+                <div id="LookBody">
+                    <div class="stf-bar">
+                        <button is="emby-button" type="button" id="LookBack" class="raised emby-button">Half a minute back</button>
+                        <button is="emby-button" type="button" id="LookOn" class="raised emby-button">Half a minute on</button>
+                        <label for="LookFrom" class="stf-small">Watch from</label>
+                        <input id="LookFrom" class="stf-text" type="text" inputmode="numeric" autocomplete="off">
+                        <span id="LookState" class="stf-small" role="status"></span>
+                    </div>
+                    <video id="Film" controls playsinline></video>
+                    <div id="LookScreen" class="stf-screen" aria-live="off"></div>
+                    <div class="stf-compare">
+                        <div><b>What is said here</b><p id="LookSaid" role="status"></p></div>
+                        <div><b>What the subtitles have here</b><div id="LookLines"></div></div>
+                    </div>
+                    <p class="fieldDescription">The left side is what the plugin hears, so a few words can be wrong. If both sides are about something else everywhere, the subtitles are for another video. If they are the same but early or late, match them by hand.</p>
+                </div>
+                <p id="LookNote" role="status"></p>
+                <div class="stf-bar">
+                    <button is="emby-button" type="button" id="LookHand" class="raised emby-button">Match by hand</button>
+                    <button is="emby-button" type="button" id="LookDelete" class="raised emby-button">Delete these subtitles</button>
+                    <button is="emby-button" type="button" id="LookClose" class="raised emby-button">Close</button>
+                </div>
+            </div>
 
             <div id="Bench" class="stf-card" hidden>
                 <h3 id="BenchTitle"></h3>
@@ -214,6 +355,15 @@
                     <div class="fieldDescription checkboxFieldDescription">About two minutes after one is added, the subtitle files next to it are checked, and moved if they're a second or more off. Subtitle files that are added later are checked too.</div>
                 </div>
                 <div class="selectContainer">
+                    <label class="selectLabel" for="MoveWrong">Move wrong subtitles to the right episode by themselves</label>
+                    <select is="emby-select" id="MoveWrong" class="emby-select-withcolor emby-select">
+                        <option value="off">Off</option>
+                        <option value="new">Only for new episodes and new subtitle files</option>
+                        <option value="all">For everything that is checked</option>
+                    </select>
+                    <div class="fieldDescription">When a subtitle file turns out to be for another episode of the same season, it's moved there and its timing is corrected. Wrong files that are in the way there move on to their own episode. Finding the episode takes up to about two minutes for each wrong file. You can undo it in the History tab.<b id="MoveNeeds" hidden> This also needs "Check new movies and episodes by themselves" above.</b></div>
+                </div>
+                <div class="selectContainer">
                     <label class="selectLabel" for="AddLanguage">Subtitle languages</label>
                     <select is="emby-select" id="AddLanguage"></select>
                     <div class="fieldDescription">Used for new videos, seasons, shows and everything. Without a choice, all languages are checked. A single subtitle that someone picks is always checked.</div>
@@ -285,7 +435,7 @@
                     t.tabIndex = on ? 0 : -1;
                     $(t.getAttribute('aria-controls')).hidden = !on;
                 });
-                if (tab.id !== 'TabSync') $('Clip').pause();
+                if (tab.id !== 'TabSync') { $('Clip').pause(); $('Film').pause(); }
                 if (tab.id === 'TabHistory') loadHistory(false);
                 tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
             }
@@ -316,6 +466,7 @@
                     supported = s.Supported;
                     showFailures(s.Failures);
                     showAllAgain(s.Failures.length, s.Retry);
+                    showMoving(s.Failures.filter(function (f) { return f.HomeId || f.OwnerKey; }).length, s.Moving);
                     var m = s.Model;
                     var loading = m.Progress !== null && m.Progress !== undefined;
                     $('ModelState').textContent = m.Ready ? 'The speech model is ready.'
@@ -323,17 +474,27 @@
                         : (m.Error ? m.Error + ' ' : '') + 'The speech model (' + m.Megabytes + ' MB) will be downloaded the first time it\'s needed.';
                     $('Download').hidden = m.Ready || loading;
                     var p = s.Speed;
-                    $('SpeedState').textContent = p.GpuProblem ? p.GpuProblem
+                    $('SpeedState').textContent = p.Off ? 'Only the processor is used, as chosen. The graphics card is left alone.'
+                        : p.GpuProblem ? p.GpuProblem + againText(p.Retry)
                         : p.Gpu && p.Cpu ? 'Listening to one minute of audio takes ' + p.Gpu + ' s on this server\'s graphics card and ' + p.Cpu + ' s on its processor.'
-                        : p.NoGpu && $('Processor').value !== 'cpu' ? 'No graphics card that can do this was found, so the processor does it.'
+                        : p.Skipped ? 'The graphics card can be used once Jellyfin has restarted.'
+                        : p.NoGpu ? 'No graphics card that can do this was found, so the processor does it.'
                         : 'Both are timed after the first fix. Without a usable graphics card, the processor does it.';
-                    $('RetryGpu').hidden = !p.GpuProblem;
+                    $('RetryGpu').hidden = !(p.Retry && p.Retry.At);
                     var t = s.Together;
                     $('TogetherState').textContent = 'Automatic checks ' + t.Automatic + ' here: Jellyfin has ' + plural(t.Processors, 'processor thread')
                         + (t.FreeMegabytes ? ' and ' + (t.FreeMegabytes / 1024).toFixed(1) + ' GB of memory available' : '')
                         + '.';
-                    if (loading || s.Looking || (s.Retry && s.Retry.Running)) timer = setTimeout(loadStatus, 1500);
+                    if (loading || s.Looking || (s.Retry && s.Retry.Running) || (s.Moving && s.Moving.Running)) timer = setTimeout(loadStatus, 1500);
                 });
+            }
+
+            // When the graphics card is tried again after a problem.
+            function againText(r) {
+                if (!r) return '';
+                var after = r.At ? ' after ' + new Date(r.At).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
+                return r.Restart ? ' The graphics card is tried again by itself once Jellyfin has restarted' + after + '.'
+                    : ' The graphics card is tried again by itself with the next subtitles' + after + '.';
             }
 
             function showAllAgain(count, r) {
@@ -349,6 +510,25 @@
             }
             $('TryAll').addEventListener('click', function () { call('POST', 'Admin/Failures/Retry', null, null).then(loadStatus); });
             $('StopAll').addEventListener('click', function () { call('POST', 'Admin/Failures/Retry/Stop', null, null).then(loadStatus); });
+
+            function showMoving(count, m) {
+                moving = !!(m && m.Running);
+                $('AllHome').hidden = !count && !m;
+                $('AllHomeName').textContent = moving ? 'Moving subtitles to their episodes'
+                    : count ? plural(count, 'subtitle file') + (count === 1 ? ' belongs to another episode' : ' belong to other episodes') : 'Subtitles were moved to their episodes';
+                $('AllHomeText').textContent = m ? m.Message : 'They get that episode\'s file name, and their timing is corrected there. Files can swap places.';
+                $('MoveAll').textContent = count === 1 ? 'Move it' : 'Move all ' + count;
+                $('MoveAll').hidden = moving || !count;
+                page.querySelectorAll('.stf-home').forEach(function (b) { b.disabled = moving; });
+            }
+            var moving = false;
+            function moveToEpisode(key, name) {
+                Dashboard.confirm(name + ' Wrong subtitles in the way there move on to their own episode, or are replaced when that isn\'t known. ' + (keepDays ? 'You can undo it in the History tab for ' + plural(keepDays, 'day') + '.' : 'You can undo it in the History tab.'), key ? 'Move these subtitles?' : 'Move all to their episodes?', function (yes) {
+                    if (!yes) return;
+                    call('POST', 'Admin/Failures/Move', { Key: key }, null).then(function () { return ''; }, function (e) { return problem(e, 'This couldn\'t be done.'); }).then(function (m) { $('Retried').textContent = m || ''; return loadStatus(); });
+                });
+            }
+            $('MoveAll').addEventListener('click', function () { moveToEpisode(null, 'Every file in this list whose episode is known is moved there.'); });
 
             // What is being tried again, by key. The list can be drawn again meanwhile, so the rows get their text from here.
             var retries = {};
@@ -385,6 +565,10 @@
                 $('Waiting').hidden = !list.length;
                 if (!list.length) box.append(el('div', 'stf-card stf-small', 'Nothing. Subtitles the plugin couldn\'t match are listed here, so you can match a line by hand.'));
                 $('ClearFailures').hidden = list.length < 2;
+                var wrong = list.filter(function (f) { return f.Wrong; }).length;
+                $('AllWrong').hidden = !wrong;
+                $('AllWrongName').textContent = wrong === 1 ? '1 subtitle file is for another video' : wrong + ' subtitle files are for other videos';
+                $('DeleteWrong').textContent = wrong === 1 ? 'Delete it' : 'Delete all ' + wrong;
                 if (list.length > 100) box.append(el('div', 'stf-small', 'The newest 100 of ' + list.length + '.'));
                 list.slice(0, 100).forEach(function (f) {
                     var row = el('div', 'stf-card stf-row');
@@ -402,16 +586,59 @@
                         retries[f.Key].box = reason;
                         reason.textContent = retries[f.Key].text;
                     }
-                    row.append(text);
-                    if (supported) row.append(again);
-                    row.append(
-                        button('Match by hand', function () { openVideo(f.ItemId, f.Key.split('/').slice(2).join('/')); }, true),
-                        button('Remove', function () { call('POST', 'Admin/Failures/Remove', { Key: f.Key }, null).then(loadStatus); }));
+                    var file = f.Key.split('/').slice(2).join('/');
+                    var actions = el('div', 'stf-actions');
+                    actions.append(button('Preview', function () { openLook(f.ItemId, file); }, true));
+                    if (f.HomeId || f.OwnerKey) {
+                        var other = f.HomeId ? f.HomeName : f.OwnerName;
+                        var there = (/^S\d+E\d+/.exec(other) || [other])[0];
+                        var home = button(f.HomeId ? 'Move to ' + there : 'Get the right ones from ' + there, function () {
+                            moveToEpisode(f.Key, f.Title + ' · ' + f.TrackName + '.' + (f.HomeId ? ' These go to ' + f.HomeName + '.' : '') + (f.OwnerKey ? ' The right ones come from ' + f.OwnerName + '.' : ''));
+                        }, true);
+                        home.classList.add('stf-home');
+                        actions.append(home);
+                    }
+                    if (supported) actions.append(again);
+                    if (!f.Wrong) actions.append(button('Match by hand', function () { openVideo(f.ItemId, file); }));
+                    if (!/^\d+$/.test(file)) actions.append(button('Delete file', function () { deleteFile(f.ItemId, file, f.Title + ' · ' + f.TrackName); }));
+                    actions.append(button('Take off list', function () { call('POST', 'Admin/Failures/Remove', { Key: f.Key }, null).then(loadStatus); }));
+                    row.append(text, actions);
                     box.append(row);
                 });
             }
 
             $('ClearFailures').addEventListener('click', function () { call('POST', 'Admin/Failures/Clear', null, null).then(loadStatus); });
+
+            // --- deleting ---
+
+            function findTrack(itemId, file) {
+                return call('GET', 'Items/' + itemId + '/Tracks').then(function (r) {
+                    return r.Tracks.find(function (t) { return t.Key.split('/').slice(2).join('/') === file; });
+                });
+            }
+            function deleteFile(itemId, file, name) {
+                Dashboard.confirm(name + '. The file next to the video is deleted.' + (keepDays ? ' You can undo that in the History tab for ' + plural(keepDays, 'day') + '.' : ' You can undo that in the History tab.'), 'Delete these subtitles?', function (yes) {
+                    if (!yes) return;
+                    findTrack(itemId, file).then(function (track) {
+                        return track ? call('POST', 'Items/' + itemId + '/Delete', { Id: track.Id }, null).then(function () { return name + ': deleted.'; }) : 'These subtitles aren\'t there any more.';
+                    }).catch(function (e) { return problem(e, 'These subtitles couldn\'t be deleted.'); }).then(function (m) {
+                        $('Retried').textContent = m;
+                        if (look && look.itemId === itemId && look.file === file) closeLook();
+                        return loadStatus();
+                    });
+                });
+            }
+            $('DeleteWrong').addEventListener('click', function () {
+                Dashboard.confirm('Every subtitle file in this list that is for another video is deleted. ' + (keepDays ? 'You can undo each in the History tab for ' + plural(keepDays, 'day') + '.' : 'You can undo each in the History tab.'), 'Delete the wrong subtitles?', function (yes) {
+                    if (!yes) return;
+                    Dashboard.showLoadingMsg();
+                    call('POST', 'Admin/Failures/DeleteWrong').then(function (r) { return r.Message; }, function (e) { return problem(e, 'This couldn\'t be done.'); }).then(function (m) {
+                        Dashboard.hideLoadingMsg();
+                        $('Retried').textContent = m;
+                        return loadStatus();
+                    });
+                });
+            });
 
             // --- history ---
 
@@ -455,9 +682,9 @@
                 list.forEach(function (s) {
                     var row = el('div', 'stf-card stf-row');
                     var text = el('div');
-                    text.append(el('div', '', 'Sync of ' + s.Name), el('div', 'stf-small', plural(s.Count, 'subtitle') + ' moved. ' + new Date(s.When).toLocaleString()));
+                    text.append(el('div', '', (s.Move ? 'Moved to the right episodes: ' : 'Sync of ') + s.Name), el('div', 'stf-small', plural(s.Count, s.Move ? 'change' : 'subtitle') + (s.Move ? '. ' : ' moved. ') + new Date(s.When).toLocaleString()));
                     row.append(text, button('Undo all', function () {
-                        Dashboard.confirm('Put back the originals of ' + plural(s.Count, 'subtitle') + '?', 'Undo the sync of ' + s.Name, function (yes) { if (yes) undo('Admin/Syncs/' + s.Id + '/Undo'); });
+                        Dashboard.confirm(s.Move ? 'Every file goes back to where it was, with its old timing.' : 'Put back the originals of ' + plural(s.Count, 'subtitle') + '?', s.Move ? 'Undo moving the subtitles of ' + s.Name : 'Undo the sync of ' + s.Name, function (yes) { if (yes) undo('Admin/Syncs/' + s.Id + '/Undo'); });
                     }));
                     box.append(row);
                 });
@@ -468,7 +695,9 @@
                 var text = el('div');
                 text.append(el('div', '', c.Title + ' · ' + c.TrackName),
                     el('div', 'stf-small', c.Message + (c.ByHand ? ' Matched by hand.' : c.New ? ' Found by the check of new videos.' : '') + ' ' + new Date(c.When).toLocaleString()));
-                row.append(text, button('Match again by hand', function () { openVideo(c.ItemId, c.Path); }), button('Undo', function () { undo('Changes/' + c.Id + '/Undo'); }));
+                row.append(text);
+                if (!c.Deleted) row.append(button('Match again by hand', function () { openVideo(c.ItemId, c.Path); }));
+                row.append(button('Undo', function () { undo('Changes/' + c.Id + '/Undo'); }));
                 $('Changes').append(row);
             }
 
@@ -516,7 +745,7 @@
                     (c ? c.Doing : []).forEach(function (d) { $('ProgressDoing').append(el('div', '', d)); });
                     var u = s.Using;
                     $('UsingName').textContent = 'Words are recognized on: ' + (u.Gpu ? 'graphics card (GPU).' : u.Gpu === false ? 'processor (CPU).' : 'graphics card or processor.');
-                    $('UsingWhy').textContent = u.Why;
+                    $('UsingWhy').textContent = u.Why + againText(u.Retry);
                     $('UsingNow').textContent = u.Doing === 'gpu' ? 'Now: recognizing words on the GPU.'
                         : u.Doing === 'cpu' ? 'Now: recognizing words on the CPU.'
                         : u.Doing ? 'Now: finding where people talk. This small step always runs on the CPU.' : '';
@@ -582,7 +811,7 @@
                         row.append(button('Episodes', function () { drill('Shows/' + i.SeriesId + '/Episodes', { seasonId: i.Id }); }));
                     } else {
                         if (supported) row.append(button('Sync', function () { showTracks(i.Id, row); }, true));
-                        row.append(button('Match by hand', function () { openVideo(i.Id, null); }));
+                        row.append(button('Preview', function () { openLook(i.Id, null); }), button('Match by hand', function () { openVideo(i.Id, null); }));
                     }
                     box.append(row);
                 });
@@ -625,6 +854,155 @@
                 call('POST', 'Items/' + itemId + '/Fix', { Id: track.Id }).then(follow).catch(function () { box.textContent = 'This couldn\'t be done. Try again.'; });
             }
 
+            // --- preview ---
+
+            var LOOK = 30;
+            var look = null; // { itemId, file, track, tracks, lines, duration, from }
+            var looking = 0;
+
+            // file as for openVideo.
+            function openLook(itemId, file) {
+                var mine = ++looking;
+                closeLook();
+                opening++;
+                close();
+                openTab($('TabSync'));
+                $('Look').hidden = false;
+                $('LookBody').hidden = true;
+                $('LookHand').hidden = $('LookDelete').hidden = true;
+                $('LookTitle').textContent = 'Preview';
+                $('LookNote').textContent = 'Loading the subtitles…';
+                $('Look').scrollIntoView({ block: 'start' });
+                call('GET', 'Items/' + itemId + '/Tracks').then(function (r) {
+                    if (mine !== looking) return null;
+                    var wanted = file === null ? r.Tracks[0] : r.Tracks.find(function (t) { return t.Key.split('/').slice(2).join('/') === file; });
+                    if (!wanted) {
+                        $('LookNote').textContent = r.Tracks.length ? 'These subtitles aren\'t there any more.' : 'This video has no subtitles that can be moved.';
+                        return null;
+                    }
+                    return lookAt(itemId, r.Tracks, wanted, mine, null);
+                }).catch(function () { if (mine === looking) $('LookNote').textContent = 'This video couldn\'t be opened. It may have been removed.'; });
+            }
+
+            function lookAt(itemId, tracks, track, mine, from) {
+                return call('GET', 'Items/' + itemId + '/Lines?' + new URLSearchParams({ id: track.Id })).then(function (r) {
+                    if (mine !== looking) return;
+                    var old = look;
+                    look = { itemId: itemId, file: track.Key.split('/').slice(2).join('/'), track: track, lines: r.Lines, duration: r.Duration, from: from };
+                    var title = $('LookTitle');
+                    title.textContent = r.Title + ' · ';
+                    if (tracks.length > 1) {
+                        var select = el('select', 'stf-text');
+                        select.style.width = 'auto';
+                        select.setAttribute('aria-label', 'Subtitles');
+                        tracks.forEach(function (t, n) {
+                            var o = el('option', '', t.Name);
+                            o.value = n;
+                            o.selected = t === track;
+                            select.append(o);
+                        });
+                        select.addEventListener('change', function () { lookAt(itemId, tracks, tracks[Number(select.value)], ++looking, look ? look.from : null); });
+                        title.append(select);
+                    } else {
+                        title.append(r.Name);
+                    }
+                    $('LookBody').hidden = $('LookHand').hidden = false;
+                    $('LookDelete').hidden = !track.CanDelete;
+                    $('LookNote').textContent = '';
+                    if (from !== null && old && old.itemId === itemId) { drawLook(); return; } // the same piece with other subtitles
+                    watch(busiest(r.Lines, r.Duration));
+                }, function (e) {
+                    return problem(e, 'These subtitles couldn\'t be read.').then(function (m) {
+                        if (mine === looking) { $('LookBody').hidden = true; $('LookNote').textContent = m; }
+                    });
+                });
+            }
+
+            // The half minute with the most lines, not right at the start or the end.
+            function busiest(lines, duration) {
+                var end = duration || lines[lines.length - 1].End;
+                var best = { from: Math.max(0, lines[0].Start - 5), count: 0 };
+                lines.forEach(function (l, n) {
+                    if (l.Start < end * 0.15 || l.Start > end * 0.85) return;
+                    var count = 0;
+                    while (n + count < lines.length && lines[n + count].Start < l.Start + LOOK) count++;
+                    if (count > best.count) best = { from: Math.max(0, l.Start - 1), count: count };
+                });
+                return best.from;
+            }
+
+            var watching = 0;
+            function fetchBlob(path, query) {
+                return fetch(ApiClient.getUrl('SubtitleTimingFix/Items/' + look.itemId + '/' + path, query), {
+                    headers: { Authorization: 'MediaBrowser Token="' + ApiClient.accessToken() + '"' }
+                }).then(function (r) {
+                    if (!r.ok) throw new Error();
+                    return r.blob();
+                });
+            }
+            function watch(from) {
+                var film = $('Film');
+                var mine = ++watching;
+                var end = look.duration || from + LOOK;
+                look.from = Math.floor(Math.max(0, Math.min(from, end - 5)));
+                $('LookFrom').value = clock(look.from);
+                releaseFilm();
+                drawLook();
+                $('LookState').textContent = 'Loading the video…';
+                $('LookSaid').textContent = 'Listening…';
+                var query = { id: look.track.Id, start: look.from, length: LOOK };
+                fetchBlob('Clip', query).then(function (blob) {
+                    if (mine !== watching || !look) return;
+                    film.src = URL.createObjectURL(blob);
+                    $('LookState').textContent = 'to ' + clock(look.from + LOOK);
+                }).catch(function () { if (mine === watching) $('LookState').textContent = 'The video couldn\'t be loaded.'; });
+                call('GET', 'Items/' + look.itemId + '/Heard?' + new URLSearchParams({ id: look.track.Id, start: look.from })).then(function (r) {
+                    if (mine !== watching) return;
+                    $('LookSaid').textContent = r.Text ? r.Text : r.Text === '' ? 'Nobody talks here.' : 'This needs the speech model, which hasn\'t been downloaded yet. You can do that under Settings.';
+                }, function () { if (mine === watching) $('LookSaid').textContent = 'The audio couldn\'t be read.'; });
+            }
+            function drawLook() {
+                var box = $('LookLines');
+                box.textContent = '';
+                look.lines.filter(function (l) { return l.End > look.from && l.Start < look.from + LOOK; }).forEach(function (l) { box.append(el('p', '', clock(l.Start) + '  ' + l.Text)); });
+                if (!box.children.length) box.append(el('p', '', 'No lines here.'));
+                lookCaption();
+            }
+            function lookCaption() {
+                if (!look) return;
+                var now = look.from + $('Film').currentTime;
+                var text = look.lines.filter(function (l) { return now >= l.Start && now < l.End; }).map(function (l) { return l.Text; }).join('\n');
+                if ($('LookScreen').textContent !== text) $('LookScreen').textContent = text;
+            }
+            function releaseFilm() {
+                var film = $('Film');
+                film.pause();
+                if (film.src) URL.revokeObjectURL(film.src);
+                film.removeAttribute('src');
+                film.load();
+            }
+            function closeLook() {
+                watching++;
+                releaseFilm();
+                look = null;
+                $('Look').hidden = true;
+            }
+            $('Film').addEventListener('timeupdate', lookCaption);
+            $('Film').addEventListener('play', function tick() {
+                lookCaption();
+                if (!$('Film').paused && page.isConnected) requestAnimationFrame(tick);
+            });
+            $('LookBack').addEventListener('click', function () { if (look) watch(look.from - LOOK); });
+            $('LookOn').addEventListener('click', function () { if (look) watch(look.from + LOOK); });
+            $('LookFrom').addEventListener('change', function () {
+                var s = seconds($('LookFrom').value);
+                if (!look) return;
+                if (s === null) $('LookFrom').value = clock(look.from); else watch(s);
+            });
+            $('LookHand').addEventListener('click', function () { if (look) openVideo(look.itemId, look.file); });
+            $('LookDelete').addEventListener('click', function () { if (look) deleteFile(look.itemId, look.file, $('LookTitle').firstChild.textContent + look.track.Name); });
+            $('LookClose').addEventListener('click', function () { looking++; closeLook(); });
+
             // --- matching by hand ---
 
             var work = null; // { itemId, track, tracks, lines, duration, from, marks, nudge }
@@ -634,6 +1012,8 @@
             function openVideo(itemId, file) {
                 var mine = ++opening;
                 close();
+                looking++;
+                closeLook();
                 openTab($('TabSync'));
                 $('Bench').hidden = false;
                 $('BenchBody').hidden = true;
@@ -824,7 +1204,7 @@
                 });
             });
             $('Reset').addEventListener('click', function () { if (work) { work.marks = []; work.nudge = 0; show(); } });
-            $('Close').addEventListener('click', function () { opening++; close(); });
+            $('Close').addEventListener('click', function () { opening++; close(); looking++; closeLook(); });
             $('Save').addEventListener('click', function () {
                 var s = shift();
                 $('Save').disabled = true;
@@ -890,11 +1270,17 @@
                 if (this.value) { languages.push(this.value); showLanguages(); }
             });
 
+            function moveNeeds() { $('MoveNeeds').hidden = $('MoveWrong').value !== 'new' || $('CheckNew').checked; }
+            $('MoveWrong').addEventListener('change', moveNeeds);
+            $('CheckNew').addEventListener('change', moveNeeds);
+
             page.addEventListener('pageshow', function () {
                 Dashboard.showLoadingMsg();
                 Promise.all([Promise.all([ApiClient.getPluginConfiguration(ID), loadLanguages()]).then(function (r) {
                     var c = r[0];
                     $('CheckNew').checked = c.CheckNew;
+                    $('MoveWrong').value = c.MoveWrong;
+                    moveNeeds();
                     languages = (c.Languages || []).slice();
                     showLanguages();
                     showOnly();
@@ -907,7 +1293,7 @@
                     $('AlwaysInMenu').checked = c.AlwaysInMenu;
                 }), loadStatus(), loadSync()]).then(Dashboard.hideLoadingMsg, Dashboard.hideLoadingMsg);
             });
-            page.addEventListener('pagehide', function () { clearTimeout(timer); clearTimeout(syncTimer); opening++; close(); });
+            page.addEventListener('pagehide', function () { clearTimeout(timer); clearTimeout(syncTimer); opening++; close(); looking++; closeLook(); });
 
             $('SubtitleTimingFixForm').addEventListener('submit', function (e) {
                 e.preventDefault();
@@ -922,6 +1308,7 @@
                     $('KeepDays').value = keepDays;
                     c.AdminsOnly = $('AdminsOnly').checked;
                     c.CheckNew = $('CheckNew').checked;
+                    c.MoveWrong = $('MoveWrong').value;
                     c.Languages = languages;
                     c.AlwaysInMenu = $('AlwaysInMenu').checked;
                     return ApiClient.updatePluginConfiguration(ID, c);
