@@ -83,6 +83,9 @@ public sealed class SpeechEngine : IDisposable
     /// <summary>Gets or sets what to call when the graphics card is about to be used (true) and when that's over (false).</summary>
     public static Action<bool>? GpuInUse { get; set; }
 
+    /// <summary>Gets or sets what to call when the graphics card did its work without a problem.</summary>
+    public static Action? GpuWorked { get; set; }
+
     /// <summary>Gets a value indicating whether the engine's libraries are loaded, graphics drivers included.</summary>
     public static bool Loaded => _loaded;
 
@@ -153,6 +156,11 @@ public sealed class SpeechEngine : IDisposable
 
             // A Vulkan loader without a working driver only shows here: whisper.cpp then uses the processor.
             GpuFound = _sawGpu;
+            if (GpuFound)
+            {
+                GpuWorked?.Invoke();
+            }
+
             return result;
         }
         finally
