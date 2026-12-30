@@ -1,6 +1,8 @@
-# Subtitle Timing Fix
+# Subtitle Fixer
 
 A Jellyfin plugin that moves subtitles that are too early or too late to the right time. Someone picks **Fix the timing** for an episode or movie; the plugin listens to a small part of the audio, finds the same moment in the subtitles, and moves the whole file by the difference.
+
+It was called Subtitle Timing Fix up to version 1.1.0. Updating keeps the settings, the history and the originals.
 
 - **Only when asked.** Nothing runs by itself, unless you turn on the check of new movies and episodes.
 - **One or many.** Administrators can also sync a season, a whole show or everything at once.
@@ -26,7 +28,7 @@ Needs Jellyfin 12.
 1. In Jellyfin, open **Dashboard → Plugins → Repositories**, click **+** and add:
    - Name: `KyleRobi`
    - URL: `https://raw.githubusercontent.com/kylerobi/jellyfin-plugin-repo/main/manifest.json`
-2. Install **Subtitle Timing Fix** from the catalog and restart Jellyfin. The download is about 21 MB, because the speech engine comes with it.
+2. Install **Subtitle Fixer** from the catalog and restart Jellyfin. The download is about 21 MB, because the speech engine comes with it.
 3. Reload the web client.
 
 Jellyfin must be allowed to write in the folder where the subtitles are.
@@ -44,7 +46,7 @@ After a fix from anywhere else, start the video again; a player that is already 
 
 ## Sync a season, a show or everything
 
-**Dashboard → Subtitle Timing Fix** has three tabs: **Sync now**, **Settings** and **History**.
+**Dashboard → Subtitle Fixer** has three tabs: **Sync now**, **Settings** and **History**.
 
 In **Sync now**, search for a show and press **Sync all episodes**, or **Seasons** to pick one season or episode. **Sync everything** checks every movie and episode.
 
@@ -131,7 +133,7 @@ Without a usable card, or if its driver fails, the processor does the work. If a
 
 ## Build
 
-`./build.sh` builds with the .NET SDK image into `dist/`. Copy the three DLLs and the `runtimes` folder into `plugins/Subtitle Timing Fix_<version>/`.
+`./build.sh` builds with the .NET SDK image into `dist/`. Copy the three DLLs and the `runtimes` folder into `plugins/Subtitle Fixer_<version>/`.
 
 ## Included software
 
