@@ -31,6 +31,8 @@ Needs Jellyfin 12.
 2. Install **Subtitle Fixer** from the catalog and restart Jellyfin. The download is about 21 MB, because the speech engine comes with it.
 3. Reload the web client.
 
+**Tabs and Menus:** Subtitle Fixer is meant to run together with [Tabs and Menus](https://github.com/kylerobi/jellyfin-plugin-tabs-and-menus). If that plugin is missing, the settings page offers to install it; if you still have Custom Tabs, it offers to replace it and keeps your tabs and settings. Subtitle Fixer works without it too.
+
 Jellyfin must be allowed to write in the folder where the subtitles are.
 
 ## What happens to the files
