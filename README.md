@@ -12,6 +12,7 @@ It was called Subtitle Timing Fix up to version 1.1.0. Updating keeps the settin
 - **Subtitles made for another film speed** (such as 25 instead of 23.976 frames per second) are stretched to fit.
 - **Differences that change along the video**, for example because a moment was cut or added, are followed: it listens at a few more places and moves every line by what fits there.
 - **Leaves the file alone when it isn't sure.** The video is then listed in the settings, where an administrator can match a line by hand.
+- **Preview.** Administrators can play half a minute of a video with what is said next to what the subtitles have there, to see whether they belong together.
 - **Undo.** Originals are kept for 30 days, or as long as you choose. The person who asked for a fix, and administrators, can undo it.
 
 ## What it can't do
