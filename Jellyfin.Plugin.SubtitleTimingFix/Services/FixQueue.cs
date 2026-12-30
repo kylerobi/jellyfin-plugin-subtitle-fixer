@@ -512,7 +512,7 @@ public sealed class FixQueue(
                 null => "Which one is known after the first check since Jellyfin started.",
                 true => setting == "gpu" ? "As chosen in Settings." : speed.Cpu is null ? "It's compared with the processor after the first fix." : "It's the faster one on this server.",
                 false => setting == "cpu" ? "As chosen in Settings."
-                    : speed.GpuProblem ?? (SpeechEngine.NoGpu ? "No graphics card that can do this was found." : "It's the faster one on this server.")
+                    : speed.GpuProblem ?? (SpeechEngine.Skipped ? "The graphics card can be used once Jellyfin has restarted." : SpeechEngine.NoGpu ? "No graphics card that can do this was found." : "It's the faster one on this server.")
             },
             Retry = card == false ? gpu.Retry() : null,
             SpeechEngine.Doing

@@ -474,9 +474,11 @@
                         : (m.Error ? m.Error + ' ' : '') + 'The speech model (' + m.Megabytes + ' MB) will be downloaded the first time it\'s needed.';
                     $('Download').hidden = m.Ready || loading;
                     var p = s.Speed;
-                    $('SpeedState').textContent = p.GpuProblem ? p.GpuProblem + againText(p.Retry)
+                    $('SpeedState').textContent = p.Off ? 'Only the processor is used, as chosen. The graphics card is left alone.'
+                        : p.GpuProblem ? p.GpuProblem + againText(p.Retry)
                         : p.Gpu && p.Cpu ? 'Listening to one minute of audio takes ' + p.Gpu + ' s on this server\'s graphics card and ' + p.Cpu + ' s on its processor.'
-                        : p.NoGpu && $('Processor').value !== 'cpu' ? 'No graphics card that can do this was found, so the processor does it.'
+                        : p.Skipped ? 'The graphics card can be used once Jellyfin has restarted.'
+                        : p.NoGpu ? 'No graphics card that can do this was found, so the processor does it.'
                         : 'Both are timed after the first fix. Without a usable graphics card, the processor does it.';
                     $('RetryGpu').hidden = !(p.Retry && p.Retry.At);
                     var t = s.Together;
