@@ -11,7 +11,16 @@ public sealed class OldNameRemover(IPluginManager plugins, ILogger<OldNameRemove
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        foreach (var old in plugins.Plugins.Where(p => p.Id == Plugin.Instance?.Id && p.Name == "Subtitle Timing Fix" && !string.IsNullOrEmpty(p.Path)).ToList())
+        // The main catalog can still offer this version under the old name. Jellyfin corrects that when it loads it, but never
+        // delete the folder this runs from, or a version that isn't older.
+        if (Plugin.Instance is not { } me)
+        {
+            return Task.CompletedTask;
+        }
+
+        var here = Path.GetDirectoryName(me.AssemblyFilePath);
+        foreach (var old in plugins.Plugins.Where(p => p.Id == me.Id && p.Name == "Subtitle Timing Fix" && !string.IsNullOrEmpty(p.Path) && p.Version < me.Version
+            && !string.Equals(Path.TrimEndingDirectorySeparator(p.Path), here, StringComparison.Ordinal)).ToList())
         {
             try
             {
